@@ -168,3 +168,50 @@ def test_latency_histogram_has_long_llm_buckets():
     # New buckets for slow local LLM responses
     assert 'llm_request_latency_seconds_bucket{le="30.0"}' in text
     assert 'llm_request_latency_seconds_bucket{le="120.0"}' in text
+
+
+
+# ---------- Maximum output tokens ----------
+
+def test_max_output_tokens_sent_as_num_predict(monkeypatch):
+    import json
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "message": {"content": "ok"},
+            "prompt_eval_count": 1,
+            "eval_count": 1,
+        })
+
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "200")
+    provider = get_provider()
+    provider.client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider.generate("hello")
+
+    assert captured["body"]["options"] == {"num_predict": 200}
+
+
+def test_no_max_output_tokens_by_default():
+    import json
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={
+            "message": {"content": "ok"},
+            "prompt_eval_count": 1,
+            "eval_count": 1,
+        })
+
+    make_ollama(handler).generate("hello")
+    assert "options" not in captured["body"]
+
+
+def test_invalid_max_output_tokens_raises(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "0")
+    with pytest.raises(ValueError):
+        get_provider()

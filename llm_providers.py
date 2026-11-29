@@ -79,12 +79,15 @@ class OllamaProvider:
         model: str,
         timeout_seconds: float,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        max_output_tokens: int | None = None,
         client: httpx.Client | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.system_prompt = system_prompt
+        # Upper limit on generated tokens (None = no limit).
+        self.max_output_tokens = max_output_tokens
         # A client can be injected in tests; normally we create our own.
         self.client = client or httpx.Client(timeout=timeout_seconds)
 
@@ -97,6 +100,9 @@ class OllamaProvider:
             ],
             "stream": False,
         }
+        if self.max_output_tokens:
+            # Ollama option that caps the number of generated tokens
+            payload["options"] = {"num_predict": self.max_output_tokens}
 
         try:
             response = self.client.post(f"{self.base_url}/api/chat", json=payload)
@@ -135,6 +141,16 @@ class OllamaProvider:
         )
 
 
+def _optional_int(value: str | None) -> int | None:
+    """Convert an environment variable to int; empty or missing means None."""
+    if value is None or value.strip() == "":
+        return None
+    number = int(value)
+    if number <= 0:
+        raise ValueError("LLM_MAX_OUTPUT_TOKENS must be a positive integer")
+    return number
+
+
 def get_provider():
     """Create the provider selected by the LLM_PROVIDER environment variable."""
     provider_name = os.getenv("LLM_PROVIDER", "mock").strip().lower()
@@ -148,6 +164,7 @@ def get_provider():
             model=os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
             timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")),
             system_prompt=os.getenv("LLM_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
+            max_output_tokens=_optional_int(os.getenv("LLM_MAX_OUTPUT_TOKENS")),
         )
 
     raise ValueError(

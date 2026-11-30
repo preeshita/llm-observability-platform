@@ -336,3 +336,60 @@ def test_azure_missing_settings_raise_clear_error(monkeypatch):
     with pytest.raises(ValueError) as exc_info:
         get_provider()
     assert "AZURE_OPENAI_API_KEY" in str(exc_info.value)
+
+
+# ---------- JSON output mode and factory overrides (used by root-cause analysis) ----------
+
+def test_ollama_json_output_sets_format():
+    import json
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"message": {"content": "{}"}, "prompt_eval_count": 1, "eval_count": 1})
+
+    provider = OllamaProvider(
+        base_url="http://fake-ollama:11434", model="llama3.2:3b", timeout_seconds=5,
+        json_output=True, client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    provider.generate("hi")
+    assert captured["body"]["format"] == "json"
+
+
+def test_azure_json_output_sets_response_format():
+    import json
+    captured = {}
+
+    def handler(request):
+        captured["body"] = json.loads(request.content)
+        return azure_ok_response()
+
+    provider = AzureOpenAIProvider(
+        endpoint="https://fake-resource.openai.azure.com", api_key="test-key-not-real",
+        deployment="my-deployment", timeout_seconds=5, json_output=True,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    provider.generate("hi")
+    assert captured["body"]["response_format"] == {"type": "json_object"}
+
+
+def test_get_provider_overrides(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "200")
+    provider = get_provider(
+        provider_name="ollama", system_prompt="RCA prompt",
+        max_output_tokens=800, timeout_seconds=240, json_output=True,
+    )
+    assert isinstance(provider, OllamaProvider)
+    assert provider.system_prompt == "RCA prompt"
+    assert provider.max_output_tokens == 800
+    assert provider.timeout_seconds == 240
+    assert provider.json_output is True
+
+
+def test_get_provider_without_arguments_is_unchanged(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "200")
+    provider = get_provider()
+    assert provider.max_output_tokens == 200
+    assert provider.json_output is False

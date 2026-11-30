@@ -83,6 +83,7 @@ class OllamaProvider:
         timeout_seconds: float,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_output_tokens: int | None = None,
+        json_output: bool = False,
         client: httpx.Client | None = None,
     ):
         self.base_url = base_url.rstrip("/")
@@ -91,6 +92,8 @@ class OllamaProvider:
         self.system_prompt = system_prompt
         # Upper limit on generated tokens (None = no limit).
         self.max_output_tokens = max_output_tokens
+        # Ask the model to answer with a JSON object (used by root-cause analysis).
+        self.json_output = json_output
         # A client can be injected in tests; normally we create our own.
         self.client = client or httpx.Client(timeout=timeout_seconds)
 
@@ -106,6 +109,8 @@ class OllamaProvider:
         if self.max_output_tokens:
             # Ollama option that caps the number of generated tokens
             payload["options"] = {"num_predict": self.max_output_tokens}
+        if self.json_output:
+            payload["format"] = "json"
 
         try:
             response = self.client.post(f"{self.base_url}/api/chat", json=payload)
@@ -167,6 +172,7 @@ class AzureOpenAIProvider:
         timeout_seconds: float,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_output_tokens: int | None = None,
+        json_output: bool = False,
         client: httpx.Client | None = None,
     ):
         self.url = endpoint.rstrip("/") + "/openai/v1/chat/completions"
@@ -175,6 +181,7 @@ class AzureOpenAIProvider:
         self.timeout_seconds = timeout_seconds
         self.system_prompt = system_prompt
         self.max_output_tokens = max_output_tokens
+        self.json_output = json_output
         self.client = client or httpx.Client(timeout=timeout_seconds)
 
     def generate(self, question: str) -> LLMResult:
@@ -187,6 +194,8 @@ class AzureOpenAIProvider:
         }
         if self.max_output_tokens:
             payload["max_completion_tokens"] = self.max_output_tokens
+        if self.json_output:
+            payload["response_format"] = {"type": "json_object"}
 
         try:
             response = self.client.post(
@@ -242,9 +251,27 @@ def _optional_int(value: str | None) -> int | None:
     return number
 
 
-def get_provider():
-    """Create the provider selected by the LLM_PROVIDER environment variable."""
-    provider_name = os.getenv("LLM_PROVIDER", "mock").strip().lower()
+def get_provider(
+    provider_name: str | None = None,
+    system_prompt: str | None = None,
+    max_output_tokens: int | None = None,
+    timeout_seconds: float | None = None,
+    json_output: bool = False,
+):
+    """
+    Create an LLM provider.
+
+    Called without arguments (as main.py does), everything comes from the
+    environment variables, exactly as before. Other components, such as the
+    root-cause analysis service, can override individual settings.
+    """
+    provider_name = (provider_name or os.getenv("LLM_PROVIDER", "mock")).strip().lower()
+    prompt = system_prompt or os.getenv("LLM_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
+    max_tokens = (
+        max_output_tokens
+        if max_output_tokens is not None
+        else _optional_int(os.getenv("LLM_MAX_OUTPUT_TOKENS"))
+    )
 
     if provider_name == "mock":
         return MockProvider()
@@ -253,9 +280,14 @@ def get_provider():
         return OllamaProvider(
             base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
             model=os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
-            timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")),
-            system_prompt=os.getenv("LLM_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
-            max_output_tokens=_optional_int(os.getenv("LLM_MAX_OUTPUT_TOKENS")),
+            timeout_seconds=(
+                timeout_seconds
+                if timeout_seconds is not None
+                else float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120"))
+            ),
+            system_prompt=prompt,
+            max_output_tokens=max_tokens,
+            json_output=json_output,
         )
 
     if provider_name == "azure_openai":
@@ -270,9 +302,14 @@ def get_provider():
             endpoint=os.environ["AZURE_OPENAI_ENDPOINT"].strip(),
             api_key=os.environ["AZURE_OPENAI_API_KEY"].strip(),
             deployment=os.environ["AZURE_OPENAI_DEPLOYMENT"].strip(),
-            timeout_seconds=float(os.getenv("AZURE_OPENAI_TIMEOUT_SECONDS", "60")),
-            system_prompt=os.getenv("LLM_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
-            max_output_tokens=_optional_int(os.getenv("LLM_MAX_OUTPUT_TOKENS")),
+            timeout_seconds=(
+                timeout_seconds
+                if timeout_seconds is not None
+                else float(os.getenv("AZURE_OPENAI_TIMEOUT_SECONDS", "60"))
+            ),
+            system_prompt=prompt,
+            max_output_tokens=max_tokens,
+            json_output=json_output,
         )
 
     raise ValueError(

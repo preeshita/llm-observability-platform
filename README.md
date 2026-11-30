@@ -2,7 +2,7 @@
 
 A Kubernetes-deployed observability platform for monitoring an AI-style question-answering API. It combines application metrics, distributed tracing, infrastructure monitoring, autoscaling, alerting, and service-level objective (SLO) views in one local development environment.
 
-> **Project status:** Local portfolio project. The `/ask` endpoint can call a real local LLM through **Ollama** (`llama3.2:3b`, CPU-only), selected with `LLM_PROVIDER=ollama`. The original mock response remains available as the default provider (`LLM_PROVIDER=mock`) and is used in CI. With Ollama, input/output token counts are the counts reported by Ollama; with the mock provider they are estimated from text length. Cost tracking is not implemented yet, and no hosted LLM API (OpenAI, Anthropic) is integrated yet.
+> **Project status:** Local portfolio project. The `/ask` endpoint can call a real local LLM through **Ollama** (`llama3.2:3b`, CPU-only), selected with `LLM_PROVIDER=ollama`. The original mock response remains available as the default provider (`LLM_PROVIDER=mock`) and is used in CI. With Ollama, input/output token counts are the counts reported by Ollama; with the mock provider they are estimated from text length. An Azure OpenAI provider (`LLM_PROVIDER=azure_openai`) is implemented and covered by mocked tests, but has not yet been tested against a live Azure deployment. All metrics carry `provider` and `model` labels. A calculated API cost metric exists for hosted providers; it has not yet been validated with live Azure usage.
 
 ## Why this project?
 
@@ -11,7 +11,8 @@ AI-backed services can fail in ways that are difficult to diagnose from applicat
 This project demonstrates how to build an observability workflow around an API:
 
 - Measure request volume, throughput, errors, and latency.
-- Track input/output token usage (reported by Ollama for real requests, estimated for the mock provider).
+- Track input/output token usage per provider and model (reported by Ollama for real requests, estimated for the mock provider).
+- Calculate API cost for hosted providers from reported tokens and configured prices.
 - Capture request traces with Langfuse instrumentation.
 - Discover Kubernetes application Pods dynamically.
 - Monitor Pod health, restarts, Deployment replicas, HPA behavior, CPU, and memory.
@@ -77,7 +78,7 @@ flowchart TB
 
 ## Dashboards
 
-The project includes four Grafana dashboards. Add your actual Grafana screenshots to `docs/images/` using the filenames below. The image references are ready; the screenshots are not fabricated or embedded in this repository automatically.
+The project includes five Grafana dashboards. Add your actual Grafana screenshots to `docs/images/` using the filenames below. The image references are ready; the screenshots are not fabricated or embedded in this repository automatically.
 
 ### 1. LLM Observability Dashboard
 
@@ -114,6 +115,14 @@ Tracks example service indicators, including availability, requests completed wi
 > **Why 60 seconds?** The original latency target (one second, bucket `le="1.0"`) suited the mock provider (~0.1 s). Real CPU-only inference with `llama3.2:3b` takes roughly 8–45 seconds for a single short answer, so the latency SLI now uses the `le="60.0"` histogram bucket. The latency histogram was extended with 15, 20, 30, 45, 60, 90 and 120 second buckets; the original buckets, including `le="1.0"`, are unchanged.
 
 > **SLO data note:** The latency panel uses a 1-day window. Requests recorded before the real LLM was introduced have no `le="60.0"` bucket, so a 7-day window that still contains those requests reports a misleadingly low value. The window can return to 7 days once it contains only real-LLM traffic. The displayed values are based only on samples Prometheus has actually collected.
+
+### 5. LLM Provider Comparison Dashboard
+
+![LLM Provider Comparison Dashboard](docs/images/llm-provider-comparison-dashboard.png)
+
+Compares providers and models side by side: successful requests, P95 latency, average output tokens per request, error rate, and calculated API cost. Every query groups by the `provider` and `model` labels, so a newly configured provider appears automatically.
+
+**Why it helps:** Shows the trade-off between providers, for example local inference (no API cost, higher latency on CPU) versus a hosted API (lower latency, cost per token). The cost panel shows no data while only local providers are in use.
 
 ## Alerting
 
@@ -200,6 +209,14 @@ LLM provider settings (none of these are secrets):
 | `OLLAMA_TIMEOUT_SECONDS` | `120` | Request timeout; a timeout returns HTTP 504 |
 | `LLM_MAX_OUTPUT_TOKENS` | not set (no limit) | Maximum generated tokens, sent to Ollama as `num_predict` |
 | `LLM_SYSTEM_PROMPT` | built-in DevOps assistant prompt | System prompt sent with every question |
+| `AZURE_OPENAI_ENDPOINT` | — | Azure OpenAI resource endpoint, e.g. `https://<resource>.openai.azure.com` |
+| `AZURE_OPENAI_API_KEY` | — | **Secret.** Store only in `.env` or a Kubernetes Secret |
+| `AZURE_OPENAI_DEPLOYMENT` | — | Azure deployment name (sent as the `model` field) |
+| `AZURE_OPENAI_TIMEOUT_SECONDS` | `60` | Request timeout for Azure OpenAI |
+| `LLM_INPUT_PRICE_PER_MILLION_TOKENS` | not set | USD per 1M input tokens, used for cost calculation (hosted providers only) |
+| `LLM_OUTPUT_PRICE_PER_MILLION_TOKENS` | not set | USD per 1M output tokens, used for cost calculation (hosted providers only) |
+
+The Azure provider calls the Azure OpenAI v1 Chat Completions API (`POST {endpoint}/openai/v1/chat/completions`) with the `api-key` header and reads token counts from the response's `usage` field. Prices are configuration, not code, because they depend on the model, region and deployment type and change over time. No cost is calculated for the mock or Ollama providers.
 
 ### Running with a local Ollama model (optional)
 
@@ -249,10 +266,24 @@ Do not commit secret manifests or real credentials. Use your own locally generat
 
 The application exposes metrics such as:
 
-- `llm_requests_total` — request counter labelled by status.
-- `llm_request_latency_seconds` — request latency histogram (buckets up to 120 seconds), exposed as `_bucket`, `_sum`, and `_count` time series.
-- `llm_tokens_total` — token counter labelled by token type (Ollama-reported counts for real requests; estimates for the mock provider).
-- `llm_errors_total` — application error counter.
+- `llm_requests_total{status, provider, model}` — request counter.
+- `llm_request_latency_seconds{provider, model}` — request latency histogram (buckets up to 120 seconds), exposed as `_bucket`, `_sum`, and `_count` time series.
+- `llm_tokens_total{token_type, provider, model}` — token counter (provider-reported counts for real requests; estimates for the mock provider).
+- `llm_errors_total{provider, model}` — application error counter.
+- `llm_cost_usd_total{provider, model}` — calculated API cost in USD (reported tokens × configured price), hosted providers only.
+
+The `model` label is the configured model (for Azure, the deployment name). Series recorded before these labels were added have no `provider` or `model` label.
+
+Example queries:
+
+```promql
+# Average output tokens per successful request, per provider
+sum by (provider, model) (increase(llm_tokens_total{token_type="output"}[1h]))
+  / sum by (provider, model) (increase(llm_requests_total{status="success"}[1h]))
+
+# Calculated API cost per provider over 24 hours
+sum by (provider, model) (increase(llm_cost_usd_total[24h]))
+```
 
 Kubernetes monitoring includes kube-state-metrics series such as `kube_pod_status_phase`, `kube_pod_container_status_restarts_total`, Deployment replica metrics, and HPA status metrics. Resource monitoring uses container CPU and memory series exposed through the Kubernetes resource metrics endpoint.
 
@@ -278,6 +309,7 @@ llm-observability-platform/
 ├── .gitignore
 ├── Dockerfile
 ├── docker-compose.yml
+├── llm_cost.py
 ├── llm_providers.py
 ├── locustfile.py
 ├── main.py
@@ -311,18 +343,18 @@ These are results from specific local test runs on one machine, not general perf
 
 This repository demonstrates an end-to-end local observability design. It is not yet a production-ready managed platform.
 
-- **Single local LLM provider:** Only Ollama (local, CPU-only) is integrated. Hosted providers such as OpenAI are planned.
+- **Azure OpenAI not live-tested:** The Azure provider is verified with mocked HTTP responses only.
 - **Inference capacity:** One CPU-only Ollama server supports roughly one concurrent user at acceptable latency on the development laptop; more concurrent users cause queueing and timeouts. A GPU would be needed for meaningfully higher throughput.
-- **No cost tracking:** Token counts are recorded, but no cost metric exists yet. Local Ollama inference has no API billing cost; hosted API cost tracking is planned.
-- **Token metrics labels:** `llm_tokens_total` is not yet labelled by provider or model.
-- **Trace validation:** Langfuse traces are created for real generations; model and token usage details are not yet attached to the Langfuse generation.
+- **Calculated, not billed, cost:** `llm_cost_usd_total` multiplies reported tokens by configured prices. It does not read the provider's invoice and ignores discounts such as cached-input pricing. It has not yet been validated against live Azure usage. Local Ollama inference has no API cost.
+- **Trace validation:** Model name and token usage are attached to each Langfuse generation; this has not yet been verified with a live Azure call.
+- **Rate limits:** A provider HTTP 429 (rate limit) is currently returned to the client as HTTP 502.
 - **Local Kubernetes:** The cluster runs on Docker Desktop, not a production-managed Kubernetes service.
 - **Alert notifications:** Alertmanager currently delivers to a local webhook receiver that logs payloads; external notification channels are future work.
 - **Alertmanager persistence:** Its current single-replica setup uses ephemeral storage; state is not preserved through Pod recreation.
 - **Metrics Server TLS:** The local Docker Desktop configuration uses `--kubelet-insecure-tls` to make local metrics collection work. This is not an appropriate production security setting.
 - **SLO history:** The rolling seven-day views need sufficient retained Prometheus history before they represent a full seven-day window.
 
-Potential next steps include a hosted LLM provider (OpenAI), provider-wise token and cost accounting, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
+Potential next steps include live Azure OpenAI validation, anomaly detection, LLM-assisted root-cause analysis, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
 
 ## What this project demonstrates
 
@@ -334,19 +366,21 @@ Potential next steps include a hosted LLM provider (OpenAI), provider-wise token
 - Monitoring autoscaling and recovery behavior.
 - Routing alert notifications with Alertmanager and a webhook receiver.
 - Testing API behavior with Pytest and Locust.
-- Integrating a real local LLM behind a configurable provider abstraction, with timeouts and error handling.
+- Integrating a real local LLM and a hosted LLM API behind a configurable provider abstraction, with timeouts and error handling.
+- Tracking tokens and calculated API cost per provider and model with labelled Prometheus metrics.
 - Load testing an LLM workload, identifying its saturation point, and explaining why CPU-based autoscaling does not help an I/O-bound service.
 - Automating checks and image publishing with GitHub Actions.
 
 ## Screenshots: how to add them
 
-Create the folder `docs/images/` and save screenshots of the four actual Grafana dashboards using these exact names:
+Create the folder `docs/images/` and save screenshots of the five actual Grafana dashboards using these exact names:
 
 ```text
 docs/images/llm-observability-dashboard.png
 docs/images/kubernetes-observability-dashboard.png
 docs/images/kubernetes-resource-monitoring-dashboard.png
 docs/images/llm-slo-dashboard.png
+docs/images/llm-provider-comparison-dashboard.png
 ```
 
 Capture each dashboard in Grafana with a readable time range and no open edit panels. Then commit the image files along with this README. The image links above will render automatically on GitHub once those files exist.

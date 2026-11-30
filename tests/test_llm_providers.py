@@ -163,11 +163,13 @@ def test_latency_histogram_has_long_llm_buckets():
     client = TestClient(main.app)
     client.post("/ask", json={"question": "bucket check"})
     text = client.get("/metrics").text
-    # SLO dashboard depends on this exact bucket label
-    assert 'llm_request_latency_seconds_bucket{le="1.0"}' in text
+    # SLO dashboard depends on these exact bucket labels
+    # (the series also carry provider and model labels)
+    assert 'llm_request_latency_seconds_bucket{le="1.0",' in text
+    assert 'llm_request_latency_seconds_bucket{le="60.0",' in text
     # New buckets for slow local LLM responses
-    assert 'llm_request_latency_seconds_bucket{le="30.0"}' in text
-    assert 'llm_request_latency_seconds_bucket{le="120.0"}' in text
+    assert 'llm_request_latency_seconds_bucket{le="30.0",' in text
+    assert 'llm_request_latency_seconds_bucket{le="120.0",' in text
 
 
 

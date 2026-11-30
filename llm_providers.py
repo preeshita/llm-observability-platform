@@ -55,6 +55,7 @@ class MockProvider:
 
     name = "mock"
     model = "mock-model"
+    billable = False  # no API billing
 
     def generate(self, question: str) -> LLMResult:
         time.sleep(0.1)
@@ -73,6 +74,7 @@ class OllamaProvider:
     """Calls a local Ollama server through its /api/chat endpoint."""
 
     name = "ollama"
+    billable = False  # local inference: no API billing
 
     def __init__(
         self,
@@ -155,6 +157,7 @@ class AzureOpenAIProvider:
     """
 
     name = "azure_openai"
+    billable = True  # hosted API: billed per token
 
     def __init__(
         self,

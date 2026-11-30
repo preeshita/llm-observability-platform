@@ -1,13 +1,14 @@
 import time
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
-from langfuse import observe
+from langfuse import observe, get_client
 from llm_providers import (
     LLMProviderError,
     LLMProviderTimeout,
     LLMResult,
     get_provider,
 )
+from llm_cost import calculate_cost, load_prices_from_env
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -25,11 +26,15 @@ app = FastAPI(
 )
 
 # Prometheus metrics
+# "provider" and "model" labels show which LLM handled each request.
 REQUEST_COUNT = Counter(
     "llm_requests_total",
     "Total number of LLM API requests",
-    ["status"]
+    ["status", "provider", "model"]
 )
+
+# Latency buckets: Prometheus defaults (up to 10 s) plus larger buckets,
+# because real local LLM responses can take 10-120 seconds.
 LATENCY_BUCKETS = (
     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0,
     2.5, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0
@@ -38,18 +43,26 @@ LATENCY_BUCKETS = (
 REQUEST_LATENCY = Histogram(
     "llm_request_latency_seconds",
     "Time taken to process LLM requests",
+    ["provider", "model"],
     buckets=LATENCY_BUCKETS
 )
 
 TOKEN_COUNT = Counter(
     "llm_tokens_total",
     "Total tokens processed",
-    ["token_type"]
+    ["token_type", "provider", "model"]
 )
 
 ERROR_COUNT = Counter(
     "llm_errors_total",
-    "Total number of LLM API errors"
+    "Total number of LLM API errors",
+    ["provider", "model"]
+)
+
+COST_TOTAL = Counter(
+    "llm_cost_usd_total",
+    "Calculated API cost in USD (reported tokens x configured price). Hosted providers only.",
+    ["provider", "model"]
 )
 
 
@@ -70,13 +83,65 @@ def health():
 
 
 # The LLM provider is chosen once at startup from the LLM_PROVIDER
-# environment variable ("mock" by default, or "ollama").
+# environment variable ("mock" by default, "ollama" or "azure_openai").
 provider = get_provider()
+
+# Prices are only used for hosted, billed providers (not mock or Ollama).
+prices = load_prices_from_env() if getattr(provider, "billable", False) else None
+
+
+def provider_labels():
+    """Provider and configured model name, used as metric labels."""
+    return (
+        getattr(provider, "name", "unknown"),
+        getattr(provider, "model", "unknown"),
+    )
+
+
+def initialise_metrics():
+    """Create the labelled series at startup so dashboards show 0 instead of 'No data'."""
+    provider_name, model = provider_labels()
+    for status in ("success", "error"):
+        REQUEST_COUNT.labels(status=status, provider=provider_name, model=model)
+    for token_type in ("input", "output"):
+        TOKEN_COUNT.labels(token_type=token_type, provider=provider_name, model=model)
+    ERROR_COUNT.labels(provider=provider_name, model=model)
+    REQUEST_LATENCY.labels(provider=provider_name, model=model)
+    if prices is not None:
+        COST_TOTAL.labels(provider=provider_name, model=model)
+
+
+initialise_metrics()
+
+
+def record_error():
+    provider_name, model = provider_labels()
+    REQUEST_COUNT.labels(status="error", provider=provider_name, model=model).inc()
+    ERROR_COUNT.labels(provider=provider_name, model=model).inc()
 
 
 @observe(name="llm-response", as_type="generation")
 def generate_llm_response(question: str) -> LLMResult:
-    return provider.generate(question)
+    result = provider.generate(question)
+
+    # Attach model and token usage to the Langfuse generation.
+    # Tracing problems must never break the API, so errors are ignored here.
+    try:
+        get_client().update_current_generation(
+            model=result.model,
+            usage_details={
+                "input": result.input_tokens,
+                "output": result.output_tokens,
+            },
+            metadata={
+                "provider": result.provider,
+                "tokens_estimated": result.tokens_estimated,
+            },
+        )
+    except Exception:
+        pass
+
+    return result
 
 
 @app.post("/ask")
@@ -88,36 +153,39 @@ def ask(payload: Question):
         result = generate_llm_response(payload.question)
 
     except LLMProviderTimeout:
-        REQUEST_COUNT.labels(status="error").inc()
-        ERROR_COUNT.inc()
+        record_error()
         raise HTTPException(
             status_code=504,
             detail="LLM provider timed out"
         )
 
     except LLMProviderError:
-        REQUEST_COUNT.labels(status="error").inc()
-        ERROR_COUNT.inc()
+        record_error()
         raise HTTPException(
             status_code=502,
             detail="LLM provider request failed"
         )
 
     except Exception:
-        REQUEST_COUNT.labels(status="error").inc()
-        ERROR_COUNT.inc()
+        record_error()
         raise HTTPException(
             status_code=500,
             detail="Request processing failed"
         )
 
     latency = time.perf_counter() - start_time
+    provider_name, model = provider_labels()
 
-    REQUEST_COUNT.labels(status="success").inc()
-    REQUEST_LATENCY.observe(latency)
+    REQUEST_COUNT.labels(status="success", provider=provider_name, model=model).inc()
+    REQUEST_LATENCY.labels(provider=provider_name, model=model).observe(latency)
 
-    TOKEN_COUNT.labels(token_type="input").inc(result.input_tokens)
-    TOKEN_COUNT.labels(token_type="output").inc(result.output_tokens)
+    TOKEN_COUNT.labels(token_type="input", provider=provider_name, model=model).inc(result.input_tokens)
+    TOKEN_COUNT.labels(token_type="output", provider=provider_name, model=model).inc(result.output_tokens)
+
+    cost_usd = None
+    if prices is not None:
+        cost_usd = calculate_cost(result.input_tokens, result.output_tokens, prices)
+        COST_TOTAL.labels(provider=provider_name, model=model).inc(cost_usd)
 
     return {
         "answer": result.answer,
@@ -127,7 +195,9 @@ def ask(payload: Question):
         "input_tokens": result.input_tokens,
         "output_tokens": result.output_tokens,
         "total_tokens": result.input_tokens + result.output_tokens,
-        "tokens_estimated": result.tokens_estimated
+        "tokens_estimated": result.tokens_estimated,
+        # None for local providers (mock, Ollama): no API billing.
+        "cost_usd": round(cost_usd, 8) if cost_usd is not None else None
     }
 
 

@@ -25,3 +25,6 @@ k8s/app-secret.yaml
 README1.md
 # Personal documentation
 README1.md
+
+# Local Locust load-test output
+load-test-results/

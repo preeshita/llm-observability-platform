@@ -215,3 +215,122 @@ def test_invalid_max_output_tokens_raises(monkeypatch):
     monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "0")
     with pytest.raises(ValueError):
         get_provider()
+
+# ---------- Azure OpenAI provider ----------
+# These tests use a fake Azure endpoint. No real API key or Azure call is used.
+
+from llm_providers import AzureOpenAIProvider
+
+
+def make_azure(handler, max_output_tokens=None) -> AzureOpenAIProvider:
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    return AzureOpenAIProvider(
+        endpoint="https://fake-resource.openai.azure.com/",
+        api_key="test-key-not-real",
+        deployment="my-deployment",
+        timeout_seconds=5,
+        max_output_tokens=max_output_tokens,
+        client=client,
+    )
+
+
+def azure_ok_response():
+    return httpx.Response(200, json={
+        "model": "gpt-4o-mini",
+        "choices": [{"message": {"role": "assistant", "content": "Grafana shows dashboards."}}],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
+    })
+
+
+def test_azure_success_uses_reported_usage():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+        captured["url"] = str(request.url)
+        captured["headers"] = request.headers
+        captured["body"] = json.loads(request.content)
+        return azure_ok_response()
+
+    result = make_azure(handler, max_output_tokens=200).generate("What is Grafana?")
+
+    # Request format
+    assert captured["url"] == "https://fake-resource.openai.azure.com/openai/v1/chat/completions"
+    assert captured["headers"]["api-key"] == "test-key-not-real"
+    assert "authorization" not in captured["headers"]
+    assert captured["body"]["model"] == "my-deployment"
+    assert captured["body"]["max_completion_tokens"] == 200
+    assert [m["role"] for m in captured["body"]["messages"]] == ["system", "user"]
+
+    # Parsed result
+    assert result.answer == "Grafana shows dashboards."
+    assert result.provider == "azure_openai"
+    assert result.model == "gpt-4o-mini"
+    assert result.input_tokens == 40
+    assert result.output_tokens == 12
+    assert result.tokens_estimated is False
+
+
+def test_azure_no_max_tokens_by_default():
+    captured = {}
+
+    def handler(request):
+        import json
+        captured["body"] = json.loads(request.content)
+        return azure_ok_response()
+
+    make_azure(handler).generate("hi")
+    assert "max_completion_tokens" not in captured["body"]
+
+
+def test_azure_rate_limit_raises_provider_error():
+    def handler(request):
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached"}})
+
+    with pytest.raises(LLMProviderError):
+        make_azure(handler).generate("hi")
+
+
+def test_azure_auth_error_does_not_leak_key():
+    def handler(request):
+        return httpx.Response(401, json={"error": {"message": "Access denied"}})
+
+    with pytest.raises(LLMProviderError) as exc_info:
+        make_azure(handler).generate("hi")
+    assert "test-key-not-real" not in str(exc_info.value)
+
+
+def test_azure_timeout_raises_timeout_error():
+    def handler(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    with pytest.raises(LLMProviderTimeout):
+        make_azure(handler).generate("hi")
+
+
+def test_azure_empty_choices_raises_provider_error():
+    def handler(request):
+        return httpx.Response(200, json={"choices": [], "usage": {}})
+
+    with pytest.raises(LLMProviderError):
+        make_azure(handler).generate("hi")
+
+
+def test_azure_selected_from_env(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "azure_openai")
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://fake-resource.openai.azure.com")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "my-deployment")
+    provider = get_provider()
+    assert isinstance(provider, AzureOpenAIProvider)
+    assert provider.model == "my-deployment"
+
+
+def test_azure_missing_settings_raise_clear_error(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "azure_openai")
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_DEPLOYMENT", raising=False)
+    with pytest.raises(ValueError) as exc_info:
+        get_provider()
+    assert "AZURE_OPENAI_API_KEY" in str(exc_info.value)

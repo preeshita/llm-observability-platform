@@ -4,8 +4,9 @@ LLM provider layer for the LLM Observability Platform.
 The /ask endpoint talks to a provider object instead of a hardcoded model.
 Which provider is used is chosen with the LLM_PROVIDER environment variable:
 
-    LLM_PROVIDER=mock     (default) - the original mocked response, no model needed
-    LLM_PROVIDER=ollama             - a local model served by Ollama
+    LLM_PROVIDER=mock          (default) - the original mocked response, no model needed
+    LLM_PROVIDER=ollama                  - a local model served by Ollama
+    LLM_PROVIDER=azure_openai            - a model deployment in Azure OpenAI (hosted, billed)
 
 Every provider returns an LLMResult, so main.py does not need to know
 which provider produced the answer.
@@ -141,6 +142,93 @@ class OllamaProvider:
         )
 
 
+class AzureOpenAIProvider:
+    """
+    Calls an Azure OpenAI model deployment through the v1 Chat Completions API:
+
+        POST {endpoint}/openai/v1/chat/completions
+        header: api-key: <key>
+        body:   {"model": "<deployment name>", "messages": [...]}
+
+    Azure needs the *deployment name* in the "model" field, not the model name.
+    Token counts come from the "usage" field of the response (provider-reported).
+    """
+
+    name = "azure_openai"
+
+    def __init__(
+        self,
+        endpoint: str,
+        api_key: str,
+        deployment: str,
+        timeout_seconds: float,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        max_output_tokens: int | None = None,
+        client: httpx.Client | None = None,
+    ):
+        self.url = endpoint.rstrip("/") + "/openai/v1/chat/completions"
+        self.api_key = api_key
+        self.model = deployment
+        self.timeout_seconds = timeout_seconds
+        self.system_prompt = system_prompt
+        self.max_output_tokens = max_output_tokens
+        self.client = client or httpx.Client(timeout=timeout_seconds)
+
+    def generate(self, question: str) -> LLMResult:
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": question},
+            ],
+        }
+        if self.max_output_tokens:
+            payload["max_completion_tokens"] = self.max_output_tokens
+
+        try:
+            response = self.client.post(
+                self.url,
+                json=payload,
+                headers={"api-key": self.api_key},
+            )
+            response.raise_for_status()
+            data = response.json()
+        except httpx.TimeoutException as exc:
+            raise LLMProviderTimeout(
+                f"Azure OpenAI did not respond within {self.timeout_seconds} seconds"
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            # Never include the API key in error messages.
+            raise LLMProviderError(
+                f"Azure OpenAI returned HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMProviderError(f"Could not reach Azure OpenAI: {exc}") from exc
+        except ValueError as exc:
+            raise LLMProviderError("Azure OpenAI returned a response that is not valid JSON") from exc
+
+        choices = data.get("choices") or []
+        answer = ""
+        if choices:
+            answer = ((choices[0].get("message") or {}).get("content") or "").strip()
+        if not answer:
+            raise LLMProviderError("Azure OpenAI returned an empty answer")
+
+        usage = data.get("usage") or {}
+        input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("completion_tokens")
+        tokens_estimated = input_tokens is None or output_tokens is None
+
+        return LLMResult(
+            answer=answer,
+            provider=self.name,
+            model=data.get("model", self.model),
+            input_tokens=input_tokens if input_tokens is not None else estimate_tokens(question),
+            output_tokens=output_tokens if output_tokens is not None else estimate_tokens(answer),
+            tokens_estimated=tokens_estimated,
+        )
+
+
 def _optional_int(value: str | None) -> int | None:
     """Convert an environment variable to int; empty or missing means None."""
     if value is None or value.strip() == "":
@@ -167,6 +255,23 @@ def get_provider():
             max_output_tokens=_optional_int(os.getenv("LLM_MAX_OUTPUT_TOKENS")),
         )
 
+    if provider_name == "azure_openai":
+        required = ["AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT"]
+        missing = [name for name in required if not os.getenv(name, "").strip()]
+        if missing:
+            raise ValueError(
+                "LLM_PROVIDER=azure_openai needs these environment variables: "
+                + ", ".join(missing)
+            )
+        return AzureOpenAIProvider(
+            endpoint=os.environ["AZURE_OPENAI_ENDPOINT"].strip(),
+            api_key=os.environ["AZURE_OPENAI_API_KEY"].strip(),
+            deployment=os.environ["AZURE_OPENAI_DEPLOYMENT"].strip(),
+            timeout_seconds=float(os.getenv("AZURE_OPENAI_TIMEOUT_SECONDS", "60")),
+            system_prompt=os.getenv("LLM_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT),
+            max_output_tokens=_optional_int(os.getenv("LLM_MAX_OUTPUT_TOKENS")),
+        )
+
     raise ValueError(
-        f"Unsupported LLM_PROVIDER '{provider_name}'. Use 'mock' or 'ollama'."
+        f"Unsupported LLM_PROVIDER '{provider_name}'. Use 'mock', 'ollama' or 'azure_openai'."
     )

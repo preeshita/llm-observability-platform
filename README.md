@@ -2,7 +2,7 @@
 
 A Kubernetes-deployed observability platform for monitoring an AI-style question-answering API. It combines application metrics, distributed tracing, infrastructure monitoring, autoscaling, alerting, and service-level objective (SLO) views in one local development environment.
 
-> **Project status:** Local portfolio project. The API currently returns a mock response; it does not yet call a live LLM provider. Token counts and cost values are estimates derived from text length, not provider-reported usage or actual billing.
+> **Project status:** Local portfolio project. The `/ask` endpoint can call a real local LLM through **Ollama** (`llama3.2:3b`, CPU-only), selected with `LLM_PROVIDER=ollama`. The original mock response remains available as the default provider (`LLM_PROVIDER=mock`) and is used in CI. With Ollama, input/output token counts are the counts reported by Ollama; with the mock provider they are estimated from text length. Cost tracking is not implemented yet, and no hosted LLM API (OpenAI, Anthropic) is integrated yet.
 
 ## Why this project?
 
@@ -11,7 +11,7 @@ AI-backed services can fail in ways that are difficult to diagnose from applicat
 This project demonstrates how to build an observability workflow around an API:
 
 - Measure request volume, throughput, errors, and latency.
-- Track estimated input/output token usage and estimated cost.
+- Track input/output token usage (reported by Ollama for real requests, estimated for the mock provider).
 - Capture request traces with Langfuse instrumentation.
 - Discover Kubernetes application Pods dynamically.
 - Monitor Pod health, restarts, Deployment replicas, HPA behavior, CPU, and memory.
@@ -26,6 +26,7 @@ This project demonstrates how to build an observability workflow around an API:
 flowchart TB
     U[Client / Locust] -->|HTTP request| S[Kubernetes NodePort Service :30080]
     S --> A[FastAPI application Pods]
+    A -->|/api/chat via host.docker.internal:11434| O[Ollama on Windows host<br/>llama3.2:3b, CPU-only]
     A -->|Application metrics :8000/metrics| P[Prometheus :30090]
     A -->|Trace instrumentation| L[Langfuse Cloud]
     P -->|PromQL queries| G[Grafana :3000]
@@ -41,13 +42,13 @@ flowchart TB
 
 1. A client or Locust sends an HTTP request to the Kubernetes NodePort Service.
 2. Kubernetes forwards the request to one of the FastAPI application Pods.
-3. FastAPI processes the request and updates Prometheus counters and latency histograms.
+3. FastAPI sends the question to the configured LLM provider. With `LLM_PROVIDER=ollama`, the Pod calls Ollama on the Windows host through `http://host.docker.internal:11434/api/chat`. FastAPI then updates Prometheus counters and latency histograms using the token counts Ollama reports.
 4. Prometheus discovers eligible application Pods and scrapes their `/metrics` endpoints.
 5. Grafana queries Prometheus using PromQL and renders dashboards.
 6. Prometheus evaluates alert rules. Firing alerts are sent to Alertmanager.
 7. Alertmanager groups and routes notifications to the in-cluster webhook receiver.
 8. Kubernetes monitoring metrics and resource metrics provide context about Pod health, scaling, CPU, and memory.
-9. Langfuse receives instrumented traces. The current response generation remains mocked.
+9. Langfuse receives instrumented traces of each generation (observation name `llm-response`).
 
 ## Technology stack
 
@@ -59,6 +60,8 @@ flowchart TB
 | Prometheus | Scrapes metrics, stores time series, evaluates alert rules, and serves PromQL |
 | Grafana | Dashboards and visual analysis |
 | Langfuse SDK | LLM-style request tracing/instrumentation |
+| Ollama | Local LLM inference server (`llama3.2:3b`, CPU-only on the development laptop) |
+| httpx | HTTP client used by the application to call Ollama |
 | Docker | Packages the API into a container image |
 | Docker Compose | Runs the initial local container-based stack |
 | Kubernetes (Docker Desktop) | Runs and manages the application and monitoring components locally |
@@ -80,7 +83,7 @@ The project includes four Grafana dashboards. Add your actual Grafana screenshot
 
 ![LLM Observability Dashboard](docs/images/llm-observability-dashboard.png)
 
-Shows application-level API behavior, including total requests, request throughput, errors, average latency, P95 latency, and estimated input/output token rates.
+Shows application-level API behavior, including total requests, request throughput, errors, average latency, P95 latency, and input/output token rates.
 
 **Why it helps:** Quickly answers whether the API is receiving traffic, how quickly it responds, whether errors are occurring, and how request behavior changes under load.
 
@@ -104,11 +107,13 @@ Shows total application CPU usage, total application memory working set, CPU usa
 
 ![LLM Service Level Objectives Dashboard](docs/images/llm-slo-dashboard.png)
 
-Tracks example rolling seven-day service indicators, including availability, requests completed within one second, estimated availability error-budget remaining, total requests, P95 latency, and successful versus failed requests.
+Tracks example service indicators, including availability, requests completed within 60 seconds, estimated availability error-budget remaining, total requests, P95 latency, and successful versus failed requests.
 
-**Why it helps:** Turns raw telemetry into service-level indicators that can be compared with explicit targets. The current demonstration targets are 99% availability and 95% of requests within one second; they are portfolio-demo targets, not contractual production SLAs.
+**Why it helps:** Turns raw telemetry into service-level indicators that can be compared with explicit targets. The current demonstration targets are 99% availability and 95% of requests completed within 60 seconds; they are portfolio-demo targets, not contractual production SLAs.
 
-> **SLO data note:** The Kubernetes Prometheus instance has only collected data since it was deployed. A seven-day dashboard range does not create seven days of historical data. The displayed values are based on samples actually available during the selected period. The one-second latency panel also requires a matching histogram bucket boundary; verify the actual `le` label in Prometheus before treating that panel as validated.
+> **Why 60 seconds?** The original latency target (one second, bucket `le="1.0"`) suited the mock provider (~0.1 s). Real CPU-only inference with `llama3.2:3b` takes roughly 8–45 seconds for a single short answer, so the latency SLI now uses the `le="60.0"` histogram bucket. The latency histogram was extended with 15, 20, 30, 45, 60, 90 and 120 second buckets; the original buckets, including `le="1.0"`, are unchanged.
+
+> **SLO data note:** The latency panel uses a 1-day window. Requests recorded before the real LLM was introduced have no `le="60.0"` bucket, so a 7-day window that still contains those requests reports a misleadingly low value. The window can return to 7 days once it contains only real-LLM traffic. The displayed values are based only on samples Prometheus has actually collected.
 
 ## Alerting
 
@@ -117,7 +122,7 @@ Prometheus evaluates these example alert rules:
 | Alert | Condition (high-level) | Purpose |
 |---|---|---|
 | `HighAPIErrorRate` | Error ratio exceeds 5% over the configured evaluation window, with a minimum request volume | Detects elevated API failures |
-| `HighAPILatency` | P95 latency exceeds 1 second for the configured duration | Detects slow API responses |
+| `HighAPILatency` | P95 latency exceeds 60 seconds for 5 minutes (raised from 1 second for CPU-only local LLM inference) | Detects unusually slow API responses |
 | `ApplicationPodRestart` | Application container restart activity is detected | Flags container instability |
 | `ApplicationReplicasUnavailable` | Available Deployment replicas remain below desired replicas | Detects reduced service capacity |
 | `HighApplicationCPU` | Application CPU usage exceeds the configured threshold | Flags high CPU consumption |
@@ -185,6 +190,30 @@ pip install -r requirements.txt
 
 Create a local `.env` file using the variable names expected by the application and Langfuse integration. Obtain your own credentials from the relevant provider. Never commit `.env` or Kubernetes Secret manifests containing credentials.
 
+LLM provider settings (none of these are secrets):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_PROVIDER` | `mock` | `mock` (no model needed) or `ollama` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API address. Use `http://host.docker.internal:11434` from Docker Compose containers or Kubernetes Pods |
+| `OLLAMA_MODEL` | `llama3.2:3b` | Ollama model tag |
+| `OLLAMA_TIMEOUT_SECONDS` | `120` | Request timeout; a timeout returns HTTP 504 |
+| `LLM_MAX_OUTPUT_TOKENS` | not set (no limit) | Maximum generated tokens, sent to Ollama as `num_predict` |
+| `LLM_SYSTEM_PROMPT` | built-in DevOps assistant prompt | System prompt sent with every question |
+
+### Running with a local Ollama model (optional)
+
+1. Install Ollama for Windows and pull the model: `ollama pull llama3.2:3b`.
+2. Confirm the server is running: `Invoke-RestMethod http://localhost:11434/`.
+3. Start the API with the Ollama provider:
+
+```powershell
+$env:LLM_PROVIDER = "ollama"
+python -m uvicorn main:app --port 8001
+```
+
+The `/ask` response then includes `provider: ollama` and `tokens_estimated: false`. Provider failures return HTTP 502 and timeouts return HTTP 504; both increment the error metrics.
+
 ### 4. Run tests
 
 ```powershell
@@ -221,8 +250,8 @@ Do not commit secret manifests or real credentials. Use your own locally generat
 The application exposes metrics such as:
 
 - `llm_requests_total` — request counter labelled by status.
-- `llm_request_latency_seconds` — request latency histogram, exposed as `_bucket`, `_sum`, and `_count` time series.
-- `llm_tokens_total` — estimated token counter labelled by token type.
+- `llm_request_latency_seconds` — request latency histogram (buckets up to 120 seconds), exposed as `_bucket`, `_sum`, and `_count` time series.
+- `llm_tokens_total` — token counter labelled by token type (Ollama-reported counts for real requests; estimates for the mock provider).
 - `llm_errors_total` — application error counter.
 
 Kubernetes monitoring includes kube-state-metrics series such as `kube_pod_status_phase`, `kube_pod_container_status_restarts_total`, Deployment replica metrics, and HPA status metrics. Resource monitoring uses container CPU and memory series exposed through the Kubernetes resource metrics endpoint.
@@ -249,6 +278,7 @@ llm-observability-platform/
 ├── .gitignore
 ├── Dockerfile
 ├── docker-compose.yml
+├── llm_providers.py
 ├── locustfile.py
 ├── main.py
 └── requirements.txt
@@ -256,21 +286,43 @@ llm-observability-platform/
 
 The local Kubernetes Secret manifest (`k8s/app-secret.yaml`) and `.env` file are intentionally excluded from source control.
 
+## Load testing with a real local LLM
+
+Locust was run against the Kubernetes deployment (`http://localhost:30080`) using `locustfile.py` (one fixed question, 1–3 s wait between requests). Hardware: Intel Core i5-8250U (4 cores / 8 threads), 16 GB RAM, CPU-only inference; Docker Desktop, Kubernetes, both Prometheus instances, and Grafana running on the same laptop.
+
+| Run | Model | Users | Max output tokens | Requests | Failures (HTTP 504) | Avg latency | Median |
+|---|---|---|---|---|---|---|---|
+| A | llama3.2:3b | 3 | no limit | 7 | 4 (57%) | 110 s | 120 s |
+| B | llama3.2:1b | 3 | no limit | 7 | 3 (43%) | 102 s | 118 s |
+| C | llama3.2:3b | 3 | 200 | 7 | 3 (43%) | 105 s | 117 s |
+
+These are results from specific local test runs on one machine, not general performance characteristics. A clean single-user baseline with the 200-token limit has not been recorded yet.
+
+**Findings:**
+
+- **Saturation:** With three concurrent users, requests arrived faster than one CPU-only Ollama server could complete them (about 0.02 requests per second in every three-user run). Requests queued until they reached the 120-second timeout and returned HTTP 504.
+- **Answer length:** Without a limit, answers averaged about 280 output tokens (measured from `llm_tokens_total`). `LLM_MAX_OUTPUT_TOKENS=200` capped every answer at exactly 200 tokens, but did not materially change the three-user results because the system was already saturated. Answers that reach the limit are truncated.
+- **Model size:** Switching to `llama3.2:1b` improved the failure rate only slightly.
+- **Autoscaling:** The CPU-based HPA stayed at 2 replicas (CPU about 7% of the 70% target). The application Pods mostly wait on network I/O to the single Ollama server, so adding Pods would not add inference capacity. CPU utilisation is not a useful scaling signal for this workload.
+- **Memory pressure:** During testing only about 1.3 GB of RAM was free and Windows memory compression held several GB, which further slowed inference.
+- **Alerting:** `HighAPILatency` entered the Pending state during the three-user test, as expected.
+
 ## Current limitations and future improvements
 
 This repository demonstrates an end-to-end local observability design. It is not yet a production-ready managed platform.
 
-- **Mock generation:** The API currently returns a mock answer; connect a real LLM provider for actual inference.
-- **Estimated token and cost values:** Current estimates are based on text length. Replace them with provider-reported usage and current model pricing.
-- **Trace validation:** Langfuse instrumentation is present, but trace content and completeness should be revalidated when real model calls are integrated.
+- **Single local LLM provider:** Only Ollama (local, CPU-only) is integrated. Hosted providers such as OpenAI are planned.
+- **Inference capacity:** One CPU-only Ollama server supports roughly one concurrent user at acceptable latency on the development laptop; more concurrent users cause queueing and timeouts. A GPU would be needed for meaningfully higher throughput.
+- **No cost tracking:** Token counts are recorded, but no cost metric exists yet. Local Ollama inference has no API billing cost; hosted API cost tracking is planned.
+- **Token metrics labels:** `llm_tokens_total` is not yet labelled by provider or model.
+- **Trace validation:** Langfuse traces are created for real generations; model and token usage details are not yet attached to the Langfuse generation.
 - **Local Kubernetes:** The cluster runs on Docker Desktop, not a production-managed Kubernetes service.
 - **Alert notifications:** Alertmanager currently delivers to a local webhook receiver that logs payloads; external notification channels are future work.
 - **Alertmanager persistence:** Its current single-replica setup uses ephemeral storage; state is not preserved through Pod recreation.
 - **Metrics Server TLS:** The local Docker Desktop configuration uses `--kubelet-insecure-tls` to make local metrics collection work. This is not an appropriate production security setting.
 - **SLO history:** The rolling seven-day views need sufficient retained Prometheus history before they represent a full seven-day window.
-- **SLO bucket verification:** The one-second latency SLI must use a histogram bucket boundary that actually exists in the application's exported metrics.
 
-Potential next steps include real provider integration, accurate token/cost accounting, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
+Potential next steps include a hosted LLM provider (OpenAI), provider-wise token and cost accounting, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
 
 ## What this project demonstrates
 
@@ -282,6 +334,8 @@ Potential next steps include real provider integration, accurate token/cost acco
 - Monitoring autoscaling and recovery behavior.
 - Routing alert notifications with Alertmanager and a webhook receiver.
 - Testing API behavior with Pytest and Locust.
+- Integrating a real local LLM behind a configurable provider abstraction, with timeouts and error handling.
+- Load testing an LLM workload, identifying its saturation point, and explaining why CPU-based autoscaling does not help an I/O-bound service.
 - Automating checks and image publishing with GitHub Actions.
 
 ## Screenshots: how to add them

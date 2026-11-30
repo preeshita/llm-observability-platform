@@ -21,7 +21,7 @@ data:
 
       # Automatically discover LLM application Pods
       - job_name: "llm-kubernetes-pods"
-        kubernetes_sd_configs:
+        kubernetes_sd_configs: 
           - role: pod
             namespaces:
               names:
@@ -54,6 +54,12 @@ data:
         static_configs:
           - targets:
               - "kube-state-metrics.kube-system.svc.cluster.local:8080"
+
+      # Scrape the anomaly detector (Stage 12.3)
+      - job_name: "anomaly-detector"
+        static_configs:
+          - targets:
+              - "anomaly-detector.monitoring.svc.cluster.local:9105"
 
       # Monitor Prometheus itself
       - job_name: "prometheus"

@@ -1,0 +1,81 @@
+# Anomaly detector (Stage 12.3.3)
+# Reuses the application image; only the start command is different.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: anomaly-detector
+  namespace: monitoring
+  labels:
+    app: anomaly-detector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: anomaly-detector
+  template:
+    metadata:
+      labels:
+        app: anomaly-detector
+    spec:
+      containers:
+        - name: anomaly-detector
+          image: ghcr.io/preeshita/llm-observability-platform:latest
+          imagePullPolicy: Always
+          command:
+            - python
+            - -m
+            - anomaly_detector.service
+          env:
+            - name: PROMETHEUS_URL
+              value: "http://prometheus-service.monitoring.svc.cluster.local:9090"
+            - name: ANOMALY_BASELINE_HOURS
+              value: "6"
+            - name: ANOMALY_THRESHOLD
+              value: "3.5"
+            - name: ANOMALY_MIN_SAMPLES
+              value: "30"
+            - name: ANOMALY_INTERVAL_SECONDS
+              value: "60"
+            - name: ANOMALY_PORT
+              value: "9105"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          ports:
+            - name: metrics
+              containerPort: 9105
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: 9105
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: 9105
+            initialDelaySeconds: 15
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: anomaly-detector
+  namespace: monitoring
+  labels:
+    app: anomaly-detector
+spec:
+  selector:
+    app: anomaly-detector
+  ports:
+    - name: metrics
+      port: 9105
+      targetPort: 9105
+      protocol: TCP

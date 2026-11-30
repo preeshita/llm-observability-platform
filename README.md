@@ -37,6 +37,8 @@ flowchart TB
     KS[kube-state-metrics] -->|Kubernetes object metrics| P
     MS[Metrics Server] -->|Resource metrics for HPA / kubectl top| K
     H[Horizontal Pod Autoscaler] -->|Scale Deployment| A
+    P -->|Range queries every 60 s| AD[Anomaly detector<br/>robust z-score]
+    AD -->|Anomaly metrics :9105/metrics| P
 ```
 
 ### Request and monitoring flow
@@ -50,6 +52,7 @@ flowchart TB
 7. Alertmanager groups and routes notifications to the in-cluster webhook receiver.
 8. Kubernetes monitoring metrics and resource metrics provide context about Pod health, scaling, CPU, and memory.
 9. Langfuse receives instrumented traces of each generation (observation name `llm-response`).
+10. The anomaly detector queries Prometheus every 60 seconds, compares the latest value of seven key metrics with their recent normal behaviour, and publishes the results as Prometheus metrics, which feed a Grafana dashboard and two alert rules.
 
 ## Technology stack
 
@@ -78,7 +81,7 @@ flowchart TB
 
 ## Dashboards
 
-The project includes five Grafana dashboards. Add your actual Grafana screenshots to `docs/images/` using the filenames below. The image references are ready; the screenshots are not fabricated or embedded in this repository automatically.
+The project includes six Grafana dashboards. Add your actual Grafana screenshots to `docs/images/` using the filenames below. The image references are ready; the screenshots are not fabricated or embedded in this repository automatically.
 
 ### 1. LLM Observability Dashboard
 
@@ -124,6 +127,74 @@ Compares providers and models side by side: successful requests, P95 latency, av
 
 **Why it helps:** Shows the trade-off between providers, for example local inference (no API cost, higher latency on CPU) versus a hosted API (lower latency, cost per token). The cost panel shows no data while only local providers are in use.
 
+### 6. LLM Anomaly Detection Dashboard
+
+![LLM Anomaly Detection Dashboard](docs/images/llm-anomaly-detection-dashboard.png)
+
+Shows the anomaly detector's results: anomaly status per metric, anomaly score over time with the 3.5 threshold line, whether enough data was available, P95 latency compared with its normal level, and the time since the detector's last check.
+
+**Why it helps:** Fixed thresholds only catch values above a chosen number. This dashboard shows values that are unusual compared with the system's own recent behaviour, even when they are below a fixed alert threshold.
+
+## Anomaly detection
+
+A separate component (`anomaly_detector/`) runs as its own Kubernetes Deployment in the `monitoring` namespace. It reuses the application image with a different start command.
+
+**Method: robust z-score.** For each metric, the detector reads the last 6 hours from Prometheus (1-minute resolution) and compares the latest value with that baseline:
+
+```text
+score = 0.6745 × (current − median(baseline)) / MAD(baseline)
+MAD   = median(|x − median(baseline)|)
+```
+
+A score above **3.5** is flagged as an anomaly. The median and the median absolute deviation (MAD) are used instead of the mean and standard deviation because a few old spikes in the baseline do not distort them. The most recent 5 minutes are excluded from the baseline, so an ongoing anomaly does not immediately become "normal". If MAD is zero, the mean absolute deviation is used; if the baseline is completely constant, any change receives a fixed score of 10.
+
+**Why this method:** It is simple, explainable ("latency is 4.2 typical deviations above normal"), and works with little data. Machine-learning methods such as Isolation Forest need large amounts of steady training data, which this test environment does not have. This is statistical anomaly detection, not a trained ML model.
+
+**Watched metrics** (only unusually high values are flagged):
+
+| Metric | Source |
+|---|---|
+| `p95_latency_seconds` | P95 of `llm_request_latency_seconds` |
+| `error_ratio` | Failed share of `llm_requests_total` |
+| `request_rate` | Requests per second |
+| `output_tokens_per_request` | Output tokens per successful request |
+| `cost_usd_per_hour` | Rate of `llm_cost_usd_total` (hosted providers only) |
+| `app_cpu_cores` | Total CPU of all application Pods |
+| `app_memory_bytes` | Total memory working set of all application Pods |
+
+CPU and memory are watched as totals across all Pods (whole-system behaviour). Individual Pods are still covered by the per-Pod `HighApplicationCPU`, `HighApplicationMemory` and `ApplicationPodRestart` alerts.
+
+**Exported metrics:** `llm_anomaly_score{metric}`, `llm_anomaly_detected{metric}`, `llm_anomaly_data_available{metric}`, `llm_anomaly_current_value{metric}`, `llm_anomaly_baseline_median{metric}`, `llm_anomaly_last_run_timestamp_seconds`, `llm_anomaly_query_errors_total{metric}`.
+
+When a metric has no current value (for example, latency while there is no traffic) or fewer than 30 baseline samples, the detector reports "not enough data" instead of guessing.
+
+**Settings:** `PROMETHEUS_URL`, `ANOMALY_BASELINE_HOURS` (6), `ANOMALY_STEP_SECONDS` (60), `ANOMALY_EXCLUDE_RECENT_MINUTES` (5), `ANOMALY_THRESHOLD` (3.5), `ANOMALY_MIN_SAMPLES` (30), `ANOMALY_INTERVAL_SECONDS` (60), `ANOMALY_PORT` (9105).
+
+Run a single check locally against Kubernetes Prometheus:
+
+```powershell
+python -m anomaly_detector.service --once
+```
+
+### Induced anomaly test
+
+A CPU-bound loop was run inside one application Pod for 10 minutes to simulate a runaway process:
+
+```powershell
+kubectl exec deploy/llm-app -- python -c "import time; end=time.time()+600; exec('while time.time()<end: pass')"
+```
+
+Observed results:
+
+- The `app_cpu_cores` anomaly score reached about **210** (threshold 3.5).
+- `LLMMetricAnomaly` fired for `app_cpu_cores` and was delivered through Alertmanager to the webhook receiver.
+- The fixed-threshold `HighApplicationCPU` alert entered the Pending state.
+- The HPA scaled the Deployment from 2 to 5 replicas (CPU 103% of the 70% target) and returned to 2 replicas after the load ended.
+- `LLMMetricAnomaly` also fired for `app_memory_bytes`. This was a side effect of scaling: five Pods use more total memory than two. Because CPU and memory are watched as totals, scaling events can appear as anomalies.
+- After the HPA scaled down, the anomaly alerts resolved.
+
+These are results from one local test run.
+
 ## Alerting
 
 Prometheus evaluates these example alert rules:
@@ -136,6 +207,8 @@ Prometheus evaluates these example alert rules:
 | `ApplicationReplicasUnavailable` | Available Deployment replicas remain below desired replicas | Detects reduced service capacity |
 | `HighApplicationCPU` | Application CPU usage exceeds the configured threshold | Flags high CPU consumption |
 | `HighApplicationMemory` | Application memory working set exceeds the configured threshold | Flags high memory consumption |
+| `LLMMetricAnomaly` | The anomaly detector flags a metric for 5 minutes | Detects unusual behaviour compared with recent normal values |
+| `AnomalyDetectorDown` | The detector is unreachable, missing, or has not completed a check for more than 5 minutes | Prevents a broken detector from silently reporting "no anomalies" |
 
 Firing alerts are routed through Alertmanager to a local webhook receiver. The receiver logs the notification payload. This demonstrates the alert delivery path; it is not currently connected to email, Slack, PagerDuty, or another external incident-management service.
 
@@ -294,6 +367,13 @@ llm-observability-platform/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
+├── anomaly_detector/
+│   ├── config.py
+│   ├── detector.py
+│   ├── prometheus_api.py
+│   └── service.py
+├── docs/
+│   └── images/
 ├── k8s/
 │   ├── monitoring/
 │   ├── app-configmap.yaml
@@ -353,8 +433,11 @@ This repository demonstrates an end-to-end local observability design. It is not
 - **Alertmanager persistence:** Its current single-replica setup uses ephemeral storage; state is not preserved through Pod recreation.
 - **Metrics Server TLS:** The local Docker Desktop configuration uses `--kubelet-insecure-tls` to make local metrics collection work. This is not an appropriate production security setting.
 - **SLO history:** The rolling seven-day views need sufficient retained Prometheus history before they represent a full seven-day window.
+- **Anomaly detection and scaling:** CPU and memory are watched as totals across all Pods, so HPA scale-ups can appear as anomalies. Check `kubectl get hpa` when `LLMMetricAnomaly` fires for `app_cpu_cores` or `app_memory_bytes`.
+- **Anomaly detection with sporadic traffic:** Latency, error, token and cost metrics only have values while requests arrive. With irregular test traffic they often report "not enough data", and a baseline that is mostly idle makes any traffic burst look unusual for `request_rate`.
+- **Anomaly method:** The robust z-score does not model daily or weekly patterns and evaluates each metric separately. A single slowly growing problem can gradually become part of the 6-hour baseline.
 
-Potential next steps include live Azure OpenAI validation, anomaly detection, LLM-assisted root-cause analysis, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
+Potential next steps include live Azure OpenAI validation, LLM-assisted root-cause analysis, seasonality-aware or multivariate anomaly detection, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
 
 ## What this project demonstrates
 
@@ -369,11 +452,12 @@ Potential next steps include live Azure OpenAI validation, anomaly detection, LL
 - Integrating a real local LLM and a hosted LLM API behind a configurable provider abstraction, with timeouts and error handling.
 - Tracking tokens and calculated API cost per provider and model with labelled Prometheus metrics.
 - Load testing an LLM workload, identifying its saturation point, and explaining why CPU-based autoscaling does not help an I/O-bound service.
+- Building a tested statistical anomaly detection service, deploying it to Kubernetes, and validating it end to end with an induced anomaly.
 - Automating checks and image publishing with GitHub Actions.
 
 ## Screenshots: how to add them
 
-Create the folder `docs/images/` and save screenshots of the five actual Grafana dashboards using these exact names:
+Create the folder `docs/images/` and save screenshots of the six actual Grafana dashboards using these exact names:
 
 ```text
 docs/images/llm-observability-dashboard.png
@@ -381,6 +465,7 @@ docs/images/kubernetes-observability-dashboard.png
 docs/images/kubernetes-resource-monitoring-dashboard.png
 docs/images/llm-slo-dashboard.png
 docs/images/llm-provider-comparison-dashboard.png
+docs/images/llm-anomaly-detection-dashboard.png
 ```
 
 Capture each dashboard in Grafana with a readable time range and no open edit panels. Then commit the image files along with this README. The image links above will render automatically on GitHub once those files exist.

@@ -94,3 +94,29 @@ groups:
         annotations:
           summary: High application memory usage
           description: An application Pod is using more than 400 MiB of memory.
+
+  - name: llm-anomaly-alerts
+    rules:
+      - alert: LLMMetricAnomaly
+        expr: |
+          max by (metric) (llm_anomaly_detected) == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Anomaly detected in {{ $labels.metric }}"
+          description: "The anomaly detector has flagged {{ $labels.metric }} as unusual (robust z-score above 3.5) for 5 minutes."
+
+      - alert: AnomalyDetectorDown
+        expr: |
+          up{job="anomaly-detector"} == 0
+          or
+          absent(up{job="anomaly-detector"})
+          or
+          (time() - max(llm_anomaly_last_run_timestamp_seconds)) > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Anomaly detector is down or stalled
+          description: The anomaly detector is not reachable or has not completed a check for more than 5 minutes.

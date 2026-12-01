@@ -102,7 +102,9 @@ Shows application-level API behavior, including total requests, request throughp
 
 ### 2. Kubernetes Observability Dashboard
 
-![Kubernetes Observability Dashboard](docs/images/kubernetes-observability-dashboard.png)
+![Kubernetes Observability Dashboard – part 1](docs/images/kubernetes-observability-dashboard_1.png)
+
+![Kubernetes Observability Dashboard – part 2](docs/images/kubernetes-observability-dashboard_2.png)
 
 Shows running, pending, and failed Pods; Pod restart activity; desired and available Deployment replicas; and HPA current and desired replica counts.
 
@@ -590,7 +592,8 @@ Create the folder `docs/images/` and save screenshots of the six actual Grafana 
 
 ```text
 docs/images/llm-observability-dashboard.png
-docs/images/kubernetes-observability-dashboard.png
+docs/images/kubernetes-observability-dashboard_1.png
+docs/images/kubernetes-observability-dashboard_2.png
 docs/images/kubernetes-resource-monitoring-dashboard.png
 docs/images/llm-slo-dashboard.png
 docs/images/llm-provider-comparison-dashboard.png

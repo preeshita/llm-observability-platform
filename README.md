@@ -1,6 +1,6 @@
 # LLM Observability Platform
 
-A Kubernetes-deployed observability platform for monitoring an AI-style question-answering API. It combines application metrics, distributed tracing, infrastructure monitoring, autoscaling, alerting, and service-level objective (SLO) views in one local development environment.
+A Kubernetes-deployed observability platform for monitoring an LLM-powered question-answering API. It combines application metrics, LLM tracing, infrastructure monitoring, autoscaling, alerting, service-level objective (SLO) views, statistical anomaly detection, alert-triggered root-cause analysis, and an observability assistant in one local development environment.
 
 > **Project status:** Local portfolio project. The `/ask` endpoint can call a real local LLM through **Ollama** (`llama3.2:3b`, CPU-only), selected with `LLM_PROVIDER=ollama`. The original mock response remains available as the default provider (`LLM_PROVIDER=mock`) and is used in CI. With Ollama, input/output token counts are the counts reported by Ollama; with the mock provider they are estimated from text length. An Azure OpenAI provider (`LLM_PROVIDER=azure_openai`) is implemented and covered by mocked tests, but has not yet been tested against a live Azure deployment. All metrics carry `provider` and `model` labels. A calculated API cost metric exists for hosted providers; it has not yet been validated with live Azure usage.
 
@@ -20,6 +20,9 @@ This project demonstrates how to build an observability workflow around an API:
 - Evaluate example availability and latency SLOs.
 - Trigger Prometheus alerts and route notifications through Alertmanager to a local webhook receiver.
 - Exercise the service with Locust and observe how Kubernetes responds.
+- Detect unusual behaviour with a statistical anomaly detector.
+- Produce an automatic first-step root-cause analysis when an alert fires.
+- Answer questions about the system's state from real monitoring data.
 
 ## Architecture
 
@@ -384,7 +387,7 @@ LLM provider settings (none of these are secrets):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LLM_PROVIDER` | `mock` | `mock` (no model needed) or `ollama` |
+| `LLM_PROVIDER` | `mock` | `mock` (no model needed), `ollama` or `azure_openai` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API address. Use `http://host.docker.internal:11434` from Docker Compose containers or Kubernetes Pods |
 | `OLLAMA_MODEL` | `llama3.2:3b` | Ollama model tag |
 | `OLLAMA_TIMEOUT_SECONDS` | `120` | Request timeout; a timeout returns HTTP 504 |

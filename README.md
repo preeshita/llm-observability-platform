@@ -39,6 +39,9 @@ flowchart TB
     H[Horizontal Pod Autoscaler] -->|Scale Deployment| A
     P -->|Range queries every 60 s| AD[Anomaly detector<br/>robust z-score]
     AD -->|Anomaly metrics :9105/metrics| P
+    AM -->|Firing alerts webhook| RCA[RCA service<br/>rules + LLM]
+    RCA -->|Evidence queries| P
+    RCA -->|Analysis prompt| O
 ```
 
 ### Request and monitoring flow
@@ -53,6 +56,7 @@ flowchart TB
 8. Kubernetes monitoring metrics and resource metrics provide context about Pod health, scaling, CPU, and memory.
 9. Langfuse receives instrumented traces of each generation (observation name `llm-response`).
 10. The anomaly detector queries Prometheus every 60 seconds, compares the latest value of seven key metrics with their recent normal behaviour, and publishes the results as Prometheus metrics, which feed a Grafana dashboard and two alert rules.
+11. When an alert fires, Alertmanager also sends it to the root-cause analysis (RCA) service. The service collects evidence from Prometheus, computes rule-based observations, asks an LLM for a structured analysis, validates the answer, and stores a report that a human can read. It only recommends; it never changes the cluster.
 
 ## Technology stack
 
@@ -195,6 +199,56 @@ Observed results:
 
 These are results from one local test run.
 
+## Root-cause analysis
+
+The RCA service (`rca/`) runs as its own Kubernetes Deployment (`rca-service`, namespace `monitoring`) and is triggered automatically by Alertmanager. It produces a report for a human to review. **It recommends only: it never runs commands or changes the cluster.**
+
+```text
+Alertmanager (firing alert)
+  → 1. Evidence: facts from Prometheus and kube-state-metrics, each with an ID (E1, E2, …)   [no AI]
+  → 2. Key observations: simple rules over the facts                                        [no AI]
+  → 3. LLM analysis: summary, possible causes, next steps as JSON                           [AI]
+  → 4. Validation: causes must cite existing fact IDs; risky commands are flagged            [no AI]
+  → report at http://localhost:30110/reports/latest
+```
+
+**Evidence collected:** active alerts with labels, P95 latency, error ratio, request rate, total and per-Pod CPU and memory, desired and available replicas, HPA current and maximum replicas, Pod restarts in the last 30 minutes, flagged anomalies, and whether the LLM backend responds. If a source cannot be read, the report says so instead of failing.
+
+**Rule-based key observations** (computed without AI) include: which alerts are active, whether one Pod uses most of the application CPU, whether the HPA is at its maximum, missing replicas, restarted Pods, anomalous metrics, and an unreachable LLM backend.
+
+**Safety checks on the LLM output:**
+
+- A possible cause must cite fact IDs that exist. Causes without valid evidence are listed as discarded.
+- Commands that would change the system (`delete`, `scale`, `rollout restart`, `apply`, …) are marked for review; commands with placeholders such as `<namespace>` and commands that are not recognised read-only `kubectl` commands are also marked.
+- If the LLM fails or returns invalid JSON, a facts-only report is produced.
+
+The report separates **confirmed facts (from monitoring)** from **possible causes (AI interpretation, not confirmed)**.
+
+**Automatic triggering:** Alertmanager sends notifications to `POST /alertmanager` in addition to the existing webhook receiver. Only firing alerts are analysed. The same alert group is analysed at most once per 15-minute cooldown, and at most five analyses wait in the queue; one runs at a time.
+
+**Settings:** `RCA_LLM_PROVIDER` (`ollama` now; `azure_openai` is supported), `RCA_MAX_OUTPUT_TOKENS` (700), `RCA_TIMEOUT_SECONDS` (240), `RCA_COOLDOWN_MINUTES` (15), `RCA_MAX_QUEUE` (5), `RCA_ENVIRONMENT_CONTEXT` (optional prompt context), `PROMETHEUS_URL`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL`.
+
+**Service metrics:** `llm_rca_webhooks_total{result}`, `llm_rca_runs_total{llm_status}`, `llm_rca_duration_seconds`, `llm_rca_queue_size`.
+
+Run locally:
+
+```powershell
+$env:RCA_LLM_PROVIDER = "ollama"
+python -m rca.analysis                                  # one analysis of the current state
+python -m uvicorn rca.service:app --port 9110           # the webhook service
+```
+
+### End-to-end test
+
+The same CPU-bound loop as in the anomaly test was run inside one application Pod. Observed results (one local run, `llama3.2:3b` on CPU):
+
+- `HighApplicationCPU` fired for Pod `llm-app-…-qqb2w`. Alertmanager delivered it to the RCA service, which queued it (`llm_rca_webhooks_total{result="queued"} = 1`) and started the analysis automatically.
+- The rule-based observations identified the cause: the Pod used **94% of application CPU (0.438 of 0.468 cores)**, and the HPA was at its maximum (5 of 5 replicas).
+- The LLM step took about **187 seconds**. Its summary was weak: it described the system as healthy while an alert was firing, and it proposed no evidence-backed cause.
+- `LLMMetricAnomaly` did not fire during this run; the anomaly section of the evidence showed no flagged metrics.
+
+**Finding:** with a small CPU-only model, the reliable part of the analysis comes from the evidence collection and the rule-based observations. The LLM adds a narrative of limited quality. Citing a real fact ID proves the evidence exists, not that the reasoning is correct; this is why AI interpretation is labelled as unconfirmed and a human makes the decision. A larger hosted model (Azure OpenAI) is expected to improve the narrative and will be compared.
+
 ## Alerting
 
 Prometheus evaluates these example alert rules:
@@ -228,6 +282,8 @@ The project is configured for local development on Docker Desktop.
 | Prometheus rules API | `http://localhost:30090/api/v1/rules` | Loaded alert rules |
 | Prometheus alerts API | `http://localhost:30090/api/v1/alerts` | Current alert state |
 | Alertmanager | `http://localhost:30093` | Alert grouping and routing UI |
+| RCA reports | `http://localhost:30110/reports` | Recent root-cause analysis reports (JSON) |
+| Latest RCA report | `http://localhost:30110/reports/latest` | Latest report as readable text |
 | Grafana | `http://localhost:3000` | Dashboards |
 | Locust | `http://localhost:8089` | Load-test UI |
 | Docker Compose Prometheus | `http://localhost:9090` | Original Docker-based Prometheus instance |
@@ -374,6 +430,10 @@ llm-observability-platform/
 │   └── service.py
 ├── docs/
 │   └── images/
+├── rca/
+│   ├── analysis.py
+│   ├── evidence.py
+│   └── service.py
 ├── k8s/
 │   ├── monitoring/
 │   ├── app-configmap.yaml
@@ -436,8 +496,11 @@ This repository demonstrates an end-to-end local observability design. It is not
 - **Anomaly detection and scaling:** CPU and memory are watched as totals across all Pods, so HPA scale-ups can appear as anomalies. Check `kubectl get hpa` when `LLMMetricAnomaly` fires for `app_cpu_cores` or `app_memory_bytes`.
 - **Anomaly detection with sporadic traffic:** Latency, error, token and cost metrics only have values while requests arrive. With irregular test traffic they often report "not enough data", and a baseline that is mostly idle makes any traffic burst look unusual for `request_rate`.
 - **Anomaly method:** The robust z-score does not model daily or weekly patterns and evaluates each metric separately. A single slowly growing problem can gradually become part of the 6-hour baseline.
+- **RCA quality with a small local model:** `llama3.2:3b` on CPU takes about 2–3 minutes per analysis and often produces weak or contradictory summaries. The rule-based observations carry the reliable findings. Live comparison with Azure OpenAI is pending.
+- **RCA inputs:** The RCA uses metrics and alerts only. Application logs are not collected centrally, so they are not part of the evidence.
+- **RCA reports are kept in memory:** Reports are lost when the `rca-service` Pod restarts, and there is no notification of a finished report.
 
-Potential next steps include live Azure OpenAI validation, LLM-assisted root-cause analysis, seasonality-aware or multivariate anomaly detection, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
+Potential next steps include live Azure OpenAI validation, an interactive observability assistant, persistent RCA reports, log aggregation, seasonality-aware or multivariate anomaly detection, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
 
 ## What this project demonstrates
 
@@ -453,6 +516,7 @@ Potential next steps include live Azure OpenAI validation, LLM-assisted root-cau
 - Tracking tokens and calculated API cost per provider and model with labelled Prometheus metrics.
 - Load testing an LLM workload, identifying its saturation point, and explaining why CPU-based autoscaling does not help an I/O-bound service.
 - Building a tested statistical anomaly detection service, deploying it to Kubernetes, and validating it end to end with an induced anomaly.
+- Automating first-step incident analysis: an alert-triggered RCA service that combines deterministic evidence and rules with an LLM, validates the model's output, and never acts on the system.
 - Automating checks and image publishing with GitHub Actions.
 
 ## Screenshots: how to add them

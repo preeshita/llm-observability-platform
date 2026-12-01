@@ -79,3 +79,34 @@ def test_prometheus_down_is_reported_not_raised():
     assert any("Prometheus alerts" in e for e in bundle.errors)
     # The backend check is also a fact: unreachable
     assert any(e.name == "llm_backend_reachable" and e.value == "NO" for e in bundle.items)
+
+
+def test_rule_based_observations_from_cpu_test_scenario():
+    alerts = [
+        {"labels": {"alertname": "LLMMetricAnomaly", "severity": "warning", "metric": "app_cpu_cores"},
+         "annotations": {}, "state": "pending", "activeAt": "x"},
+    ]
+    values = {
+        "sum by (pod) (rate(container_cpu": [({"pod": "llm-app-busy"}, 0.321), ({"pod": "llm-app-b"}, 0.012),
+                                              ({"pod": "llm-app-c"}, 0.033)],
+        "status_current_replicas": [({}, 5)],
+        "spec_max_replicas": [({}, 5)],
+        "kube_deployment_spec_replicas": [({}, 5)],
+        "kube_deployment_status_replicas_available": [({}, 5)],
+        "llm_anomaly_score": [({"metric": "app_cpu_cores"}, 174.8), ({"metric": "app_memory_bytes"}, 56146.1)],
+    }
+    bundle = collect_evidence(client(make_handler(alerts, values)), PROM)
+    obs = {e.name: e.value for e in bundle.items if e.source == "observation"}
+
+    assert "LLMMetricAnomaly (pending, metric=app_cpu_cores)" in obs["active_alerts_summary"]
+    assert obs["cpu_concentrated_in_one_pod"].startswith("pod llm-app-busy uses 88% of application CPU")
+    assert obs["hpa_at_maximum"] == "HPA is at its maximum (5 of 5 replicas)"
+    assert obs["anomalous_metrics"] == "app_cpu_cores, app_memory_bytes"
+    assert "replicas_missing" not in obs
+    # Huge robust z-scores are shown simply
+    assert "anomaly_score [app_memory_bytes] = >1000 (extreme)" in bundle.as_text()
+
+
+def test_no_observations_when_idle():
+    bundle = collect_evidence(client(make_handler()), PROM)
+    assert [e for e in bundle.items if e.source == "observation"] == []

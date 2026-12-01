@@ -245,7 +245,7 @@ The same CPU-bound loop as in the anomaly test was run inside one application Po
 - `HighApplicationCPU` fired for Pod `llm-app-…-qqb2w`. Alertmanager delivered it to the RCA service, which queued it (`llm_rca_webhooks_total{result="queued"} = 1`) and started the analysis automatically.
 - The rule-based observations identified the cause: the Pod used **94% of application CPU (0.438 of 0.468 cores)**, and the HPA was at its maximum (5 of 5 replicas).
 - The LLM step took about **187 seconds**. Its summary was weak: it described the system as healthy while an alert was firing, and it proposed no evidence-backed cause.
-- `LLMMetricAnomaly` did not fire during this run; the anomaly section of the evidence showed no flagged metrics.
+- `LLMMetricAnomaly` did not fire during this run. The laptop had been asleep overnight, so the anomaly detector did not yet have its minimum of 30 baseline samples and reported "not enough data". The fixed-threshold `HighApplicationCPU` alert covered the gap, which shows why both alert types are kept.
 
 **Finding:** with a small CPU-only model, the reliable part of the analysis comes from the evidence collection and the rule-based observations. The LLM adds a narrative of limited quality. Citing a real fact ID proves the evidence exists, not that the reasoning is correct; this is why AI interpretation is labelled as unconfirmed and a human makes the decision. A larger hosted model (Azure OpenAI) is expected to improve the narrative and will be compared.
 
@@ -494,6 +494,7 @@ This repository demonstrates an end-to-end local observability design. It is not
 - **Metrics Server TLS:** The local Docker Desktop configuration uses `--kubelet-insecure-tls` to make local metrics collection work. This is not an appropriate production security setting.
 - **SLO history:** The rolling seven-day views need sufficient retained Prometheus history before they represent a full seven-day window.
 - **Anomaly detection and scaling:** CPU and memory are watched as totals across all Pods, so HPA scale-ups can appear as anomalies. Check `kubectl get hpa` when `LLMMetricAnomaly` fires for `app_cpu_cores` or `app_memory_bytes`.
+- **Anomaly detection after downtime:** After the cluster or laptop has been off or asleep, the detector needs at least 30 minutes of new data before it can flag anomalies. Fixed-threshold alerts still work during this warm-up.
 - **Anomaly detection with sporadic traffic:** Latency, error, token and cost metrics only have values while requests arrive. With irregular test traffic they often report "not enough data", and a baseline that is mostly idle makes any traffic burst look unusual for `request_rate`.
 - **Anomaly method:** The robust z-score does not model daily or weekly patterns and evaluates each metric separately. A single slowly growing problem can gradually become part of the 6-hour baseline.
 - **RCA quality with a small local model:** `llama3.2:3b` on CPU takes about 2–3 minutes per analysis and often produces weak or contradictory summaries. The rule-based observations carry the reliable findings. Live comparison with Azure OpenAI is pending.

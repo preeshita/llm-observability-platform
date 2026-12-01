@@ -15,6 +15,7 @@ Endpoints:
   GET  /reports/{id}      one report as readable text
   GET  /health            liveness/readiness
   GET  /metrics           Prometheus metrics of the RCA service itself
+  POST /assistant/ask     observability assistant (see assistant/api.py)
 
 Run locally:  python -m uvicorn rca.service:app --port 9110
 The service only RECOMMENDS. It never runs commands or changes the cluster.
@@ -34,6 +35,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
 
+from assistant.api import router as assistant_router
 from rca.analysis import RCAReport, analyze, render_text
 from rca.evidence import collect_evidence, default_settings
 
@@ -161,8 +163,10 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="LLM Observability – Root-cause analysis", lifespan=lifespan)
+app = FastAPI(title="LLM Observability – Root-cause analysis and assistant", lifespan=lifespan)
 app.mount("/metrics", make_asgi_app())
+# Observability assistant (Stage 12.5): POST /assistant/ask, GET /assistant/questions
+app.include_router(assistant_router)
 
 
 @app.get("/health")

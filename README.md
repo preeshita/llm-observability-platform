@@ -42,6 +42,7 @@ flowchart TB
     AM -->|Firing alerts webhook| RCA[RCA service<br/>rules + LLM]
     RCA -->|Evidence queries| P
     RCA -->|Analysis prompt| O
+    Q[User question] -->|POST /assistant/ask| RCA
 ```
 
 ### Request and monitoring flow
@@ -57,6 +58,7 @@ flowchart TB
 9. Langfuse receives instrumented traces of each generation (observation name `llm-response`).
 10. The anomaly detector queries Prometheus every 60 seconds, compares the latest value of seven key metrics with their recent normal behaviour, and publishes the results as Prometheus metrics, which feed a Grafana dashboard and two alert rules.
 11. When an alert fires, Alertmanager also sends it to the root-cause analysis (RCA) service. The service collects evidence from Prometheus, computes rule-based observations, asks an LLM for a structured analysis, validates the answer, and stores a report that a human can read. It only recommends; it never changes the cluster.
+12. A person can ask the observability assistant (served by the same Pod) questions such as "Is my application healthy?". It answers from fixed Prometheus queries and adds an AI explanation only where it helps.
 
 ## Technology stack
 
@@ -249,6 +251,54 @@ The same CPU-bound loop as in the anomaly test was run inside one application Po
 
 **Finding:** with a small CPU-only model, the reliable part of the analysis comes from the evidence collection and the rule-based observations. The LLM adds a narrative of limited quality. Citing a real fact ID proves the evidence exists, not that the reasoning is correct; this is why AI interpretation is labelled as unconfirmed and a human makes the decision. A larger hosted model (Azure OpenAI) is expected to improve the narrative and will be compared.
 
+## Observability assistant
+
+The assistant (`assistant/`) answers questions about the running system from real monitoring data. It is served by the `rca-service` Pod (`POST http://localhost:30110/assistant/ask`) and is also available as a command-line tool.
+
+**Approach: fixed question types, AI only for explanation.** Each question is matched by keywords to one of 11 question types. For that type, the assistant runs fixed, tested PromQL queries; it never writes queries itself. Code computes a short answer from the data, and an LLM explanation is added only for "why" questions and non-trivial situations.
+
+| Question type | Example |
+|---|---|
+| `health` | Is my application healthy? |
+| `error_rate` | What is the current API error rate? |
+| `top_cpu_pod` / `top_memory_pod` | Which Pod is consuming the most CPU? |
+| `alerts` | Are any Prometheus alerts firing? |
+| `latency` | Why did latency increase? |
+| `restarts` | What caused the recent Pod restart? (includes the last termination reason) |
+| `cost` | How much did the LLM API cost today? |
+| `provider_comparison` | Which model or provider is more expensive? |
+| `traffic` | How many requests did the API get in the last hour? |
+| `investigate_first` | What should I investigate first? (ranks the RCA's rule-based observations) |
+
+Unsupported questions receive "I can't answer that yet" and a list of supported questions.
+
+**Every answer is labelled by source:**
+
+- `ANSWER (computed from data, no AI)` – a short answer computed by code
+- `DATA (retrieved from Prometheus)` – the retrieved values
+- `INTERPRETATION (AI, not confirmed)` – the LLM's explanation, based only on that data
+
+**Number check:** every number in the AI explanation must appear in the retrieved data. Numbers that do not are listed as unverified, so invented figures are visible. If the LLM fails, the data answer is still returned.
+
+Simple factual questions (alerts, error rate, CPU, cost, traffic) are answered in well under a second without the LLM. With `llama3.2:3b` on CPU, an explained answer takes roughly one to two minutes.
+
+```powershell
+python -m assistant.ask "Which pod is using the most CPU?"
+python -m assistant.ask --explain "Is my application healthy?"
+python -m assistant.ask --list
+```
+
+```powershell
+$body = @{ question = "Is my application healthy?" } | ConvertTo-Json
+Invoke-RestMethod -Uri "http://localhost:30110/assistant/ask" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 300
+```
+
+**Settings:** `ASSISTANT_LLM_PROVIDER` (falls back to `RCA_LLM_PROVIDER`), `ASSISTANT_MAX_OUTPUT_TOKENS` (250), `ASSISTANT_TIMEOUT_SECONDS` (180), `PROMETHEUS_URL`.
+
+### Validation
+
+On the idle system, the assistant reported a healthy application, an evenly spread CPU load, no alerts and no API cost (only local providers were used); an unsupported question was declined. After a CPU-load test, the health question returned "Not healthy: 1 alert(s) firing; anomalies in app_cpu_cores", and "What should I investigate first?" pointed to the firing `LLMMetricAnomaly` alert. The AI explanations restated the retrieved data correctly and contained no unverified numbers; their advice was generic. These are results from local test runs.
+
 ## Alerting
 
 Prometheus evaluates these example alert rules:
@@ -284,6 +334,8 @@ The project is configured for local development on Docker Desktop.
 | Alertmanager | `http://localhost:30093` | Alert grouping and routing UI |
 | RCA reports | `http://localhost:30110/reports` | Recent root-cause analysis reports (JSON) |
 | Latest RCA report | `http://localhost:30110/reports/latest` | Latest report as readable text |
+| Assistant | `http://localhost:30110/assistant/ask` | Ask a question (POST, JSON `{"question": "..."}`) |
+| Assistant questions | `http://localhost:30110/assistant/questions` | Supported example questions |
 | Grafana | `http://localhost:3000` | Dashboards |
 | Locust | `http://localhost:8089` | Load-test UI |
 | Docker Compose Prometheus | `http://localhost:9090` | Original Docker-based Prometheus instance |
@@ -430,6 +482,13 @@ llm-observability-platform/
 │   └── service.py
 ├── docs/
 │   └── images/
+├── assistant/
+│   ├── api.py
+│   ├── ask.py
+│   ├── data.py
+│   ├── explain.py
+│   ├── intents.py
+│   └── prometheus.py
 ├── rca/
 │   ├── analysis.py
 │   ├── evidence.py
@@ -500,8 +559,9 @@ This repository demonstrates an end-to-end local observability design. It is not
 - **RCA quality with a small local model:** `llama3.2:3b` on CPU takes about 2–3 minutes per analysis and often produces weak or contradictory summaries. The rule-based observations carry the reliable findings. Live comparison with Azure OpenAI is pending.
 - **RCA inputs:** The RCA uses metrics and alerts only. Application logs are not collected centrally, so they are not part of the evidence.
 - **RCA reports are kept in memory:** Reports are lost when the `rca-service` Pod restarts, and there is no notification of a finished report.
+- **Assistant scope:** The assistant only answers the 11 defined question types, matched by keywords; unusual wording can be matched to the wrong type or not at all. It has no conversation memory and no user interface beyond the API and command line. A tool-calling agent mode (the LLM choosing queries itself) is planned for use with a larger hosted model.
 
-Potential next steps include live Azure OpenAI validation, an interactive observability assistant, persistent RCA reports, log aggregation, seasonality-aware or multivariate anomaly detection, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
+Potential next steps include live Azure OpenAI validation, a tool-calling agent mode for the assistant, a chat interface, persistent RCA reports, log aggregation, seasonality-aware or multivariate anomaly detection, durable monitoring storage, external alert routing, dashboards-as-code, production-grade authentication and secrets management, and deployment to a managed Kubernetes cluster.
 
 ## What this project demonstrates
 
@@ -518,6 +578,7 @@ Potential next steps include live Azure OpenAI validation, an interactive observ
 - Load testing an LLM workload, identifying its saturation point, and explaining why CPU-based autoscaling does not help an I/O-bound service.
 - Building a tested statistical anomaly detection service, deploying it to Kubernetes, and validating it end to end with an induced anomaly.
 - Automating first-step incident analysis: an alert-triggered RCA service that combines deterministic evidence and rules with an LLM, validates the model's output, and never acts on the system.
+- Building a grounded observability assistant that answers from fixed monitoring queries, labels data and AI interpretation separately, and flags numbers the model did not get from the data.
 - Automating checks and image publishing with GitHub Actions.
 
 ## Screenshots: how to add them

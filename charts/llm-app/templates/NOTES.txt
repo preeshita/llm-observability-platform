@@ -1,0 +1,8 @@
+llm-app {{ .Chart.AppVersion }} is installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+API:     http://localhost:{{ .Values.service.nodePort }}
+Health:  http://localhost:{{ .Values.service.nodePort }}/health
+Docs:    http://localhost:{{ .Values.service.nodePort }}/docs
+LLM provider: {{ .Values.config.LLM_PROVIDER }}
+
+Check:   kubectl get deploy,svc,cm,hpa -l app.kubernetes.io/instance={{ .Release.Name }} -n {{ .Release.Namespace }}

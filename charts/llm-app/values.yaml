@@ -1,0 +1,60 @@
+# Settings for the llm-app chart.
+# Everything that differs between environments (local laptop, cloud) belongs here.
+
+# Base name of all resources. Kept as "llm-app" so the existing resources
+# (llm-app, llm-app-service, llm-app-config, llm-app-hpa) are reused.
+name: llm-app
+
+image:
+  repository: ghcr.io/preeshita/llm-observability-platform
+  tag: latest
+  pullPolicy: Always
+
+# Only used when autoscaling is disabled. With the HPA enabled, the HPA
+# decides the number of replicas, so the chart does not set it.
+replicaCount: 2
+
+containerPort: 8000
+
+service:
+  type: NodePort
+  port: 8000
+  nodePort: 30080
+
+# Environment variables for the application (rendered into the ConfigMap).
+config:
+  LANGFUSE_BASE_URL: "https://us.cloud.langfuse.com"
+  PYTHONUNBUFFERED: "1"
+  APP_ENV: "production"
+  LLM_PROVIDER: "ollama"
+  OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+  OLLAMA_MODEL: "llama3.2:3b"
+  OLLAMA_TIMEOUT_SECONDS: "120"
+  LLM_MAX_OUTPUT_TOKENS: "200"
+
+# Name of a Secret that already exists in the namespace (created outside Helm
+# from k8s/app-secret.yaml, which is not committed). The chart never contains
+# secret values. Set to "" to run without a Secret.
+existingSecret: llm-app-secret
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+probes:
+  liveness:
+    initialDelaySeconds: 15
+    periodSeconds: 10
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 5
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70

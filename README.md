@@ -432,9 +432,33 @@ docker compose ps
 
 Use `docker compose logs -f` to inspect service logs. The Compose setup is the initial container-based development environment; the Kubernetes NodePort URLs in this document refer to the Kubernetes deployment.
 
-### 6. Deploy to Kubernetes
+### 6. Deploy to Kubernetes with Helm
 
-The Kubernetes manifests are under `k8s/`. Review image references and local secret configuration before applying them. Apply the ConfigMap, Secret, application Deployment, Service, HPA, and monitoring manifests in the order described in the project setup notes.
+The Kubernetes deployment is packaged as two Helm charts under `charts/`:
+
+- `charts/llm-app`: the FastAPI application (Deployment, Service on NodePort 30080, ConfigMap, HPA).
+- `charts/monitoring`: Prometheus, Alertmanager, the alert receiver, the anomaly detector, and the RCA/assistant service.
+
+Some resources are deliberately kept outside Helm, so uninstalling a release can never delete them: the `monitoring` namespace and the Prometheus PVC (`k8s/prerequisites/`), the application Secret (created locally, never committed), kube-state-metrics, and metrics-server.
+
+First-time setup:
+
+```powershell
+kubectl apply -f k8s/prerequisites/
+kubectl apply -f k8s/app-secret.yaml   # local Secret, not in Git
+helm install llm-app charts/llm-app -n default
+helm install monitoring charts/monitoring -n monitoring
+```
+
+Changing configuration, and rolling it back:
+
+```powershell
+helm upgrade llm-app charts/llm-app -n default --set config.LLM_MAX_OUTPUT_TOKENS=150
+helm history llm-app -n default
+helm rollback llm-app <revision> -n default
+```
+
+Configuration and alert-rule changes restart the affected pods automatically (checksum annotations). Both charts are validated with `helm lint` and `helm template` in CI.
 
 Useful checks:
 
@@ -498,16 +522,16 @@ llm-observability-platform/
 │   ├── analysis.py
 │   ├── evidence.py
 │   └── service.py
+├── charts/
+│   ├── llm-app/
+│   └── monitoring/
 ├── k8s/
-│   ├── monitoring/
-│   ├── app-configmap.yaml
-│   ├── app-deployment.yaml
-│   ├── app-service.yaml
-│   └── app-hpa.yaml
+│   └── prerequisites/
+│       ├── namespace.yaml
+│       └── prometheus-pvc.yaml
 ├── monitoring/
 │   └── prometheus/
-│       ├── prometheus.yml
-│       └── alert-rules.yml
+│       └── prometheus.yml        # Docker Compose Prometheus only
 ├── tests/
 ├── .dockerignore
 ├── .gitignore

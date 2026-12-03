@@ -41,11 +41,31 @@ jobs:
         run: |
           python -m pytest -v
 
+  # Job: Validate Helm charts
+  helm-lint:
+    name: Lint Helm Charts
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint charts
+        run: helm lint charts/llm-app charts/monitoring
+
+      - name: Render charts
+        run: |
+          helm template llm-app charts/llm-app > /dev/null
+          helm template monitoring charts/monitoring -n monitoring > /dev/null
+
   # Job 2: Build and publish Docker image
   build-and-push:
     name: Build and Push Docker Image
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, helm-lint]
 
     # Publish only after a push to main, not for pull requests
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

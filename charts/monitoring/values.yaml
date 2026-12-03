@@ -1,0 +1,92 @@
+# Settings for the monitoring chart (namespace "monitoring").
+#
+# Prerequisites that are NOT part of this chart (created once with kubectl):
+#   - the namespace "monitoring"
+#   - the PersistentVolumeClaim "prometheus-storage" (Prometheus data)
+#   - kube-state-metrics and metrics-server (kube-system)
+# Keeping the PVC outside Helm means no Helm command can ever delete the data.
+
+# Image of this project (used by the anomaly detector and the RCA service).
+appImage:
+  repository: ghcr.io/preeshita/llm-observability-platform
+  tag: latest
+  pullPolicy: Always
+
+prometheus:
+  image: prom/prometheus:v3.7.3
+  retentionTime: 15d
+  retentionSize: 4GB
+  existingClaim: prometheus-storage
+  service:
+    nodePort: 30090
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+alertmanager:
+  image: quay.io/prometheus/alertmanager:v0.29.0
+  externalUrl: http://localhost:30093
+  service:
+    nodePort: 30093
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+alertReceiver:
+  image: python:3.12-slim
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+anomalyDetector:
+  env:
+    PROMETHEUS_URL: "http://prometheus-service.monitoring.svc.cluster.local:9090"
+    ANOMALY_BASELINE_HOURS: "6"
+    ANOMALY_THRESHOLD: "3.5"
+    ANOMALY_MIN_SAMPLES: "30"
+    ANOMALY_INTERVAL_SECONDS: "60"
+    ANOMALY_PORT: "9105"
+    PYTHONUNBUFFERED: "1"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+rcaService:
+  # Next week (Stage 13): RCA_LLM_PROVIDER "azure_openai" + an existing Secret.
+  env:
+    PROMETHEUS_URL: "http://prometheus-service.monitoring.svc.cluster.local:9090"
+    RCA_LLM_PROVIDER: "ollama"
+    OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+    OLLAMA_MODEL: "llama3.2:3b"
+    RCA_MAX_OUTPUT_TOKENS: "700"
+    RCA_TIMEOUT_SECONDS: "240"
+    RCA_COOLDOWN_MINUTES: "15"
+    RCA_MAX_QUEUE: "5"
+    PYTHONUNBUFFERED: "1"
+  # Name of an existing Secret with extra settings (e.g. AZURE_OPENAI_API_KEY). Empty = none.
+  existingSecret: ""
+  service:
+    nodePort: 30110
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 300m
+      memory: 384Mi

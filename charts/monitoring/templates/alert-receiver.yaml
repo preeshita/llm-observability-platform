@@ -1,0 +1,81 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alert-receiver-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "monitoring.labels" (dict "component" "alert-receiver" "root" $) | nindent 4 }}
+data:
+  # Content comes from charts/monitoring/files/receiver.py
+  receiver.py: |
+    {{- .Files.Get "files/receiver.py" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alert-receiver
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "monitoring.labels" (dict "component" "alert-receiver" "root" $) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alert-receiver
+  template:
+    metadata:
+      labels:
+        {{- include "monitoring.labels" (dict "component" "alert-receiver" "root" $) | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Files.Get "files/receiver.py" | sha256sum }}
+    spec:
+      containers:
+        - name: alert-receiver
+          image: {{ .Values.alertReceiver.image }}
+          command:
+            - python
+            - /app/receiver.py
+          ports:
+            - name: http
+              containerPort: 5001
+              protocol: TCP
+          resources:
+            {{- toYaml .Values.alertReceiver.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5001
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5001
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: receiver-script
+              mountPath: /app/receiver.py
+              subPath: receiver.py
+              readOnly: true
+      volumes:
+        - name: receiver-script
+          configMap:
+            name: alert-receiver-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alert-receiver
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "monitoring.labels" (dict "component" "alert-receiver" "root" $) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app: alert-receiver
+  ports:
+    - name: http
+      port: 5001
+      targetPort: 5001
+      protocol: TCP

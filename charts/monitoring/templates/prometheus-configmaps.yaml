@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "monitoring.labels" (dict "component" "prometheus" "root" $) | nindent 4 }}
+data:
+  # Content comes from charts/monitoring/files/prometheus.yml
+  prometheus.yml: |
+    {{- .Files.Get "files/prometheus.yml" | nindent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-alert-rules
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "monitoring.labels" (dict "component" "prometheus" "root" $) | nindent 4 }}
+data:
+  # Content comes from charts/monitoring/files/alert-rules.yml
+  alert-rules.yml: |
+    {{- .Files.Get "files/alert-rules.yml" | nindent 4 }}

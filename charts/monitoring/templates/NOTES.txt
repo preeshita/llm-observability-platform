@@ -1,0 +1,10 @@
+Monitoring stack installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+Prometheus:    http://localhost:{{ .Values.prometheus.service.nodePort }}
+Alertmanager:  http://localhost:{{ .Values.alertmanager.service.nodePort }}
+RCA reports:   http://localhost:{{ .Values.rcaService.service.nodePort }}/reports/latest
+Assistant:     http://localhost:{{ .Values.rcaService.service.nodePort }}/docs  (POST /assistant/ask)
+RCA LLM:       {{ .Values.rcaService.env.RCA_LLM_PROVIDER }}
+
+Prometheus data stays in the existing PVC "{{ .Values.prometheus.existingClaim }}" (not managed by Helm).
+Check: kubectl get deploy,svc,cm -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}

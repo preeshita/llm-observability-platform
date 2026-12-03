@@ -6,13 +6,16 @@ This module uses NO AI. It collects facts from monitoring systems:
   - flagged anomalies (anomaly detector metrics in Prometheus)
   - key application and Kubernetes metrics (Prometheus, kube-state-metrics)
   - whether the LLM backend (Ollama) answers
+  - recent failed requests and warnings from the logs (Loki, Stage 15.6)
 
 Every fact gets an ID (E1, E2, ...). The LLM may only refer to these IDs,
 which lets us check that every suggested cause is backed by real data.
 """
 
+import json
 import math
 import os
+import time
 from dataclasses import dataclass, field
 
 import httpx
@@ -171,6 +174,93 @@ def _collect_metrics(client: httpx.Client, prometheus_url: str, bundle: Evidence
                            number=value)
 
 
+# ---- Loki (Stage 15.6) ----
+# Only the services that write structured JSON logs (Stage 15.5) are searched.
+LOG_WINDOW = "10m"
+JSON_APPS = "llm-app|rca-service|anomaly-detector"
+LOG_ERROR_QUERY = (
+    'sum by (error_type) (count_over_time({app="llm-app"} | json '
+    '| event="llm_request" | status="error" [' + LOG_WINDOW + ']))'
+)
+LOG_WARNING_QUERY = (
+    'sum by (app) (count_over_time({app=~"' + JSON_APPS + '"} | json '
+    '| level=~"warning|error|critical" [' + LOG_WINDOW + ']))'
+)
+LOG_RECENT_ERRORS_QUERY = '{app="llm-app"} | json | event="llm_request" | status="error"'
+RECENT_ERROR_LINES = 3
+
+
+def _loki_get(client: httpx.Client, loki_url: str, path: str, params: dict) -> dict:
+    response = client.get(loki_url.rstrip("/") + path, params=params)
+    response.raise_for_status()
+    body = response.json()
+    if body.get("status") != "success":
+        raise ValueError(body.get("error", "unknown Loki error"))
+    return body.get("data", {})
+
+
+def _short_log_line(line: str) -> str:
+    """One failed-request log line as a short text, e.g. 'LLMProviderTimeout, HTTP 504, 120.9 s'."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return line[:200]
+    parts = [str(entry.get("error_type", "?")), f"HTTP {entry.get('http_status', '?')}"]
+    if entry.get("latency_seconds") is not None:
+        parts.append(f"{entry['latency_seconds']} s")
+    if entry.get("ts"):
+        parts.append(f"at {entry['ts']}")
+    return ", ".join(parts)
+
+
+def _collect_logs(client: httpx.Client, loki_url: str, bundle: EvidenceBundle, now: float) -> None:
+    # 1. Failed /ask requests by error type
+    try:
+        result = _loki_get(client, loki_url, "/loki/api/v1/query", {"query": LOG_ERROR_QUERY}).get("result", [])
+    except (httpx.HTTPError, ValueError) as exc:
+        bundle.errors.append(f"Loki: {exc}")
+        return  # Loki is not reachable; skip the other log queries
+    counts = [(s["metric"].get("error_type", "?"), float(s["value"][1])) for s in result]
+    counts = [(name, n) for name, n in counts if math.isfinite(n) and n > 0]
+    if counts:
+        for error_type, n in sorted(counts):
+            bundle.add("loki:logs", f"failed_requests_{LOG_WINDOW} [{error_type}]", f"{n:.0f}",
+                       "llm-app log lines with event=llm_request, status=error", number=n)
+    else:
+        bundle.add("loki:logs", f"failed_requests_{LOG_WINDOW}", "none")
+
+    # 2. Warning and error lines per service
+    try:
+        result = _loki_get(client, loki_url, "/loki/api/v1/query", {"query": LOG_WARNING_QUERY}).get("result", [])
+    except (httpx.HTTPError, ValueError) as exc:
+        bundle.errors.append(f"Loki warnings: {exc}")
+        result = []
+    for series in result:
+        n = float(series["value"][1])
+        if math.isfinite(n) and n > 0:
+            bundle.add("loki:logs", f"warning_log_lines_{LOG_WINDOW} [{series['metric'].get('app', '?')}]",
+                       f"{n:.0f}", "log lines with level warning, error or critical", number=n)
+
+    # 3. The most recent failed requests (only when there are any)
+    if not counts:
+        return
+    params = {
+        "query": LOG_RECENT_ERRORS_QUERY,
+        "limit": RECENT_ERROR_LINES,
+        "direction": "backward",
+        "start": str(int((now - 600) * 1e9)),
+        "end": str(int(now * 1e9)),
+    }
+    try:
+        streams = _loki_get(client, loki_url, "/loki/api/v1/query_range", params).get("result", [])
+    except (httpx.HTTPError, ValueError) as exc:
+        bundle.errors.append(f"Loki recent errors: {exc}")
+        return
+    lines = sorted((v for s in streams for v in s.get("values", [])), key=lambda v: int(v[0]), reverse=True)
+    for _ts, line in lines[:RECENT_ERROR_LINES]:
+        bundle.add("loki:logs", "recent_failed_request", _short_log_line(line))
+
+
 def _check_llm_backend(client: httpx.Client, url: str, bundle: EvidenceBundle) -> None:
     try:
         response = client.get(url, timeout=5)
@@ -241,11 +331,28 @@ def add_observations(bundle: EvidenceBundle) -> None:
         bundle.add("observation", "llm_backend_down", "the LLM backend (Ollama) is not reachable",
                    f"from {backend.id}")
 
+    # 7. Failed requests seen in the logs (Stage 15.6)
+    failed = [e for e in bundle.starting_with("failed_requests_") if e.number]
+    if failed:
+        total_failed = sum(e.number for e in failed)
+        by_type = ", ".join(f"{e.name.split('[', 1)[1][:-1]}: {e.number:.0f}" for e in failed)
+        bundle.add("observation", "failed_requests_in_logs",
+                   f"{total_failed:.0f} failed request(s) in the last {LOG_WINDOW} ({by_type})",
+                   f"from {ids(*failed)}")
+        timeouts = [e for e in failed if e.name.endswith("[LLMProviderTimeout]")]
+        if timeouts and backend and backend.value.startswith("yes"):
+            bundle.add("observation", "timeouts_while_backend_up",
+                       "requests time out although the LLM backend answers: likely slow inference "
+                       "(model loading after a restart, long answers or overload), not an outage",
+                       f"from {ids(*timeouts, backend)}")
+
 
 def collect_evidence(
     client: httpx.Client,
     prometheus_url: str,
     llm_backend_url: str | None = None,
+    loki_url: str | None = None,
+    now: float | None = None,
 ) -> EvidenceBundle:
     """Collect all facts. Never raises: failed sources are listed in bundle.errors."""
     bundle = EvidenceBundle()
@@ -253,6 +360,8 @@ def collect_evidence(
     _collect_metrics(client, prometheus_url, bundle)
     if llm_backend_url:
         _check_llm_backend(client, llm_backend_url, bundle)
+    if loki_url:
+        _collect_logs(client, loki_url, bundle, now if now is not None else time.time())
     add_observations(bundle)
     return bundle
 
@@ -264,7 +373,13 @@ def default_settings() -> tuple[str, str | None]:
     return prometheus_url, backend
 
 
+def loki_url_from_env() -> str | None:
+    """Loki base URL (LOKI_URL), or None when logs should not be used."""
+    return os.getenv("LOKI_URL", "").strip() or None
+
+
 if __name__ == "__main__":
-    # Local check: python -m rca.evidence
+    # Local check: python -m rca.evidence   (set LOKI_URL=http://localhost:31100 to include logs)
     prom, backend = default_settings()
-    print(collect_evidence(httpx.Client(timeout=15), prom, backend or "http://localhost:11434").as_text())
+    print(collect_evidence(httpx.Client(timeout=15), prom, backend or "http://localhost:11434",
+                           loki_url_from_env()).as_text())

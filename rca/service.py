@@ -38,7 +38,7 @@ from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
 from assistant.api import router as assistant_router
 from json_logging import log_event, setup_logging
 from rca.analysis import RCAReport, analyze, render_text
-from rca.evidence import collect_evidence, default_settings
+from rca.evidence import collect_evidence, default_settings, loki_url_from_env
 
 setup_logging("rca-service")
 log = logging.getLogger("rca")
@@ -92,7 +92,7 @@ class RCAService:
     def _default_analysis(trigger: list[str]) -> RCAReport:
         prometheus_url, backend = default_settings()
         with httpx.Client(timeout=15) as client:
-            evidence = collect_evidence(client, prometheus_url, backend)
+            evidence = collect_evidence(client, prometheus_url, backend, loki_url_from_env())
         return analyze(evidence, trigger)
 
     # ---- webhook handling ----

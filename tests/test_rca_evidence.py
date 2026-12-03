@@ -110,3 +110,81 @@ def test_rule_based_observations_from_cpu_test_scenario():
 def test_no_observations_when_idle():
     bundle = collect_evidence(client(make_handler()), PROM)
     assert [e for e in bundle.items if e.source == "observation"] == []
+
+
+# ---- Logs from Loki (Stage 15.6) ----
+
+LOKI = "http://fake-loki:3100"
+
+
+def loki_handler(errors=None, warnings=None, lines=None, loki_down=False):
+    """errors: {error_type: count}; warnings: {app: count}; lines: [json strings, newest first]."""
+    prom = make_handler()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host != "fake-loki":
+            return prom(request)
+        if loki_down:
+            raise httpx.ConnectError("refused", request=request)
+        if request.url.path == "/loki/api/v1/query_range":
+            assert request.url.params["direction"] == "backward"
+            values = [[str(1800000000000000000 - i), line] for i, line in enumerate(lines or [])]
+            return httpx.Response(200, json={"status": "success", "data": {
+                "resultType": "streams", "result": [{"stream": {"app": "llm-app"}, "values": values}]}})
+        query = request.url.params["query"]
+        if "error_type" in query:
+            return vector(*[({"error_type": k}, v) for k, v in (errors or {}).items()])
+        if "level=~" in query:
+            return vector(*[({"app": k}, v) for k, v in (warnings or {}).items()])
+        return vector()
+    return handler
+
+
+def test_logs_add_failed_requests_and_timeout_observation():
+    line = ('{"ts": "2026-12-03T16:58:37.822Z", "level": "warning", "event": "llm_request", '
+            '"status": "error", "http_status": 504, "error_type": "LLMProviderTimeout", '
+            '"latency_seconds": 120.942}')
+    handler = loki_handler(errors={"LLMProviderTimeout": 3, "LLMProviderError": 1},
+                           warnings={"llm-app": 4}, lines=[line])
+    bundle = collect_evidence(client(handler), PROM, "http://fake-ollama:11434", loki_url=LOKI, now=1.8e9)
+    text = bundle.as_text()
+    obs = {e.name: e.value for e in bundle.items if e.source == "observation"}
+
+    assert "failed_requests_10m [LLMProviderTimeout] = 3" in text
+    assert "failed_requests_10m [LLMProviderError] = 1" in text
+    assert "warning_log_lines_10m [llm-app] = 4" in text
+    assert "recent_failed_request = LLMProviderTimeout, HTTP 504, 120.942 s, at 2026-12-03T16:58:37.822Z" in text
+    assert obs["failed_requests_in_logs"] == \
+        "4 failed request(s) in the last 10m (LLMProviderError: 1, LLMProviderTimeout: 3)"
+    assert "timeouts_while_backend_up" in obs
+    assert bundle.errors == []
+
+
+def test_logs_without_errors():
+    bundle = collect_evidence(client(loki_handler()), PROM, loki_url=LOKI)
+    assert "failed_requests_10m = none" in bundle.as_text()
+    assert "recent_failed_request" not in bundle.as_text()
+    assert [e for e in bundle.items if e.source == "observation"] == []
+
+
+def test_no_timeout_observation_when_backend_is_down():
+    # A timeout while Ollama is unreachable is explained by llm_backend_down instead.
+    def handler(request):
+        if request.url.host == "fake-ollama":
+            raise httpx.ConnectError("refused", request=request)
+        return loki_handler(errors={"LLMProviderTimeout": 2})(request)
+    bundle = collect_evidence(client(handler), PROM, "http://fake-ollama:11434", loki_url=LOKI)
+    obs = {e.name for e in bundle.items if e.source == "observation"}
+    assert {"llm_backend_down", "failed_requests_in_logs"} <= obs
+    assert "timeouts_while_backend_up" not in obs
+
+
+def test_loki_down_is_reported_not_raised():
+    bundle = collect_evidence(client(loki_handler(loki_down=True)), PROM, loki_url=LOKI)
+    assert any(e.startswith("Loki:") for e in bundle.errors)
+    assert not bundle.starting_with("failed_requests_")
+
+
+def test_logs_are_skipped_without_loki_url():
+    bundle = collect_evidence(client(loki_handler(errors={"LLMProviderTimeout": 1})), PROM)
+    assert not [e for e in bundle.items if e.source == "loki:logs"]

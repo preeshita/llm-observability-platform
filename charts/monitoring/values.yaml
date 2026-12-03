@@ -59,6 +59,7 @@ anomalyDetector:
     ANOMALY_INTERVAL_SECONDS: "60"
     ANOMALY_PORT: "9105"
     PYTHONUNBUFFERED: "1"
+    LOG_FORMAT: "json"
   resources:
     requests:
       cpu: 50m
@@ -79,6 +80,7 @@ rcaService:
     RCA_COOLDOWN_MINUTES: "15"
     RCA_MAX_QUEUE: "5"
     PYTHONUNBUFFERED: "1"
+    LOG_FORMAT: "json"
   # Name of an existing Secret with extra settings (e.g. AZURE_OPENAI_API_KEY). Empty = none.
   existingSecret: ""
   service:

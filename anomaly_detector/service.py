@@ -14,6 +14,7 @@ Run continuously (exposes http://localhost:9105/metrics):
 """
 
 import argparse
+import logging
 import math
 import time
 
@@ -23,6 +24,9 @@ from prometheus_client import Counter, Gauge, start_http_server
 from anomaly_detector.config import METRICS, MetricSpec, Settings, load_settings
 from anomaly_detector.detector import AnomalyResult, evaluate
 from anomaly_detector.prometheus_api import PrometheusQueryError, query_range
+from json_logging import log_event, setup_logging
+
+log = logging.getLogger("anomaly_detector")
 
 ANOMALY_SCORE = Gauge(
     "llm_anomaly_score", "Robust z-score of the current value (NaN when not enough data)", ["metric"]
@@ -97,6 +101,8 @@ def run_once(client: httpx.Client, settings: Settings, now: float | None = None)
             result = evaluate_metric(client, settings, spec, now)
         except PrometheusQueryError as exc:
             QUERY_ERRORS.labels(spec.name).inc()
+            log_event(log, logging.WARNING, f"Prometheus query failed for {spec.name}",
+                      event="anomaly_query_error", metric=spec.name, error=str(exc))
             result = AnomalyResult(spec.name, False, None, None, None, False, str(exc))
         publish(result)
         results.append(result)
@@ -124,13 +130,21 @@ def main() -> None:
         print_table(run_once(client, settings))
         return
 
+    setup_logging("anomaly-detector")
     start_http_server(settings.port)
-    print(f"Anomaly detector running: metrics on port {settings.port}, "
-          f"Prometheus {settings.prometheus_url}, every {settings.interval_seconds}s", flush=True)
+    log_event(log, logging.INFO,
+              f"Anomaly detector running: metrics on port {settings.port}, "
+              f"Prometheus {settings.prometheus_url}, every {settings.interval_seconds}s",
+              event="anomaly_detector_started", port=settings.port,
+              interval_seconds=settings.interval_seconds)
     while True:
         results = run_once(client, settings)
         flagged = [r.metric for r in results if r.is_anomaly]
-        print(f"run complete; anomalies: {flagged or 'none'}", flush=True)
+        log_event(log, logging.WARNING if flagged else logging.INFO,
+                  f"run complete; anomalies: {flagged or 'none'}",
+                  event="anomaly_run", anomalies=flagged,
+                  evaluated=sum(1 for r in results if r.data_available),
+                  metrics=len(results))
         time.sleep(settings.interval_seconds)
 
 

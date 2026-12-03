@@ -36,11 +36,12 @@ from fastapi.responses import PlainTextResponse
 from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
 
 from assistant.api import router as assistant_router
+from json_logging import log_event, setup_logging
 from rca.analysis import RCAReport, analyze, render_text
 from rca.evidence import collect_evidence, default_settings
 
+setup_logging("rca-service")
 log = logging.getLogger("rca")
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 WEBHOOKS = Counter("llm_rca_webhooks_total", "Alertmanager notifications received", ["result"])
 RUNS = Counter("llm_rca_runs_total", "Completed root-cause analyses", ["llm_status"])
@@ -122,7 +123,9 @@ class RCAService:
         except queue.Empty:
             return None
         QUEUE_SIZE.set(self.jobs.qsize())
-        log.info("RCA started for %s", ", ".join(job.trigger))
+        log_event(log, logging.INFO, "RCA started for " + ", ".join(job.trigger),
+                  event="rca_started", trigger=job.trigger,
+                  queued_seconds=round(time.time() - job.received_at, 1))
         start = time.perf_counter()
         try:
             report = self.run_analysis(job.trigger)
@@ -138,7 +141,10 @@ class RCAService:
             report_id = self.next_id
             self.next_id += 1
             self.reports.appendleft((report_id, report))
-        log.info("RCA report #%d\n%s", report_id, render_text(report))
+        log_event(log, logging.INFO, f"RCA report #{report_id}\n{render_text(report)}",
+                  event="rca_report", report_id=report_id, trigger=job.trigger,
+                  llm_status=report.llm_status,
+                  duration_seconds=round(time.perf_counter() - start, 1))
         return report
 
     def start(self) -> None:
@@ -183,7 +189,9 @@ async def alertmanager_webhook(request: Request):
         raise HTTPException(status_code=400, detail="invalid JSON")
     result = service.submit(payload)
     WEBHOOKS.labels(result).inc()
-    log.info("webhook %s: %s", result, ", ".join(describe_alerts(payload)) or payload.get("status"))
+    alerts = describe_alerts(payload)
+    log_event(log, logging.INFO, f"webhook {result}: {', '.join(alerts) or payload.get('status')}",
+              event="rca_webhook", result=result, alerts=alerts)
     return {"result": result}
 
 

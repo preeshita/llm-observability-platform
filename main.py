@@ -1,3 +1,4 @@
+import logging
 import time
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -10,7 +11,12 @@ from llm_providers import (
 )
 from llm_cost import calculate_cost, load_prices_from_env
 from dotenv import load_dotenv
+from json_logging import log_event, setup_logging
 load_dotenv()
+
+# Structured logs (LOG_FORMAT=json in Kubernetes, readable text locally).
+setup_logging("llm-app")
+log = logging.getLogger("llm_app")
 
 
 from prometheus_client import (
@@ -114,10 +120,21 @@ def initialise_metrics():
 initialise_metrics()
 
 
-def record_error():
+def record_error(start_time: float, http_status: int, error: Exception):
     provider_name, model = provider_labels()
     REQUEST_COUNT.labels(status="error", provider=provider_name, model=model).inc()
     ERROR_COUNT.labels(provider=provider_name, model=model).inc()
+    # The question text and the error message are not logged (they may contain user data).
+    log_event(
+        log, logging.WARNING, "LLM request failed",
+        event="llm_request",
+        status="error",
+        http_status=http_status,
+        error_type=type(error).__name__,
+        provider=provider_name,
+        model=model,
+        latency_seconds=round(time.perf_counter() - start_time, 3),
+    )
 
 
 @observe(name="llm-response", as_type="generation")
@@ -152,22 +169,22 @@ def ask(payload: Question):
         # Generate the response and capture it in Langfuse
         result = generate_llm_response(payload.question)
 
-    except LLMProviderTimeout:
-        record_error()
+    except LLMProviderTimeout as error:
+        record_error(start_time, 504, error)
         raise HTTPException(
             status_code=504,
             detail="LLM provider timed out"
         )
 
-    except LLMProviderError:
-        record_error()
+    except LLMProviderError as error:
+        record_error(start_time, 502, error)
         raise HTTPException(
             status_code=502,
             detail="LLM provider request failed"
         )
 
-    except Exception:
-        record_error()
+    except Exception as error:
+        record_error(start_time, 500, error)
         raise HTTPException(
             status_code=500,
             detail="Request processing failed"
@@ -186,6 +203,21 @@ def ask(payload: Question):
     if prices is not None:
         cost_usd = calculate_cost(result.input_tokens, result.output_tokens, prices)
         COST_TOTAL.labels(provider=provider_name, model=model).inc(cost_usd)
+
+    log_event(
+        log, logging.INFO, "LLM request completed",
+        event="llm_request",
+        status="success",
+        http_status=200,
+        provider=result.provider,
+        model=result.model,
+        latency_seconds=round(latency, 3),
+        question_chars=len(payload.question),
+        input_tokens=result.input_tokens,
+        output_tokens=result.output_tokens,
+        tokens_estimated=result.tokens_estimated,
+        cost_usd=round(cost_usd, 8) if cost_usd is not None else None,
+    )
 
     return {
         "answer": result.answer,

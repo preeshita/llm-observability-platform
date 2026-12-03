@@ -31,6 +31,7 @@ config:
   OLLAMA_MODEL: "llama3.2:3b"
   OLLAMA_TIMEOUT_SECONDS: "120"
   LLM_MAX_OUTPUT_TOKENS: "200"
+  LOG_FORMAT: "json"
 
 # Name of a Secret that already exists in the namespace (created outside Helm
 # from k8s/app-secret.yaml, which is not committed). The chart never contains

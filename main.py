@@ -12,6 +12,7 @@ from llm_providers import (
 from llm_cost import calculate_cost, load_prices_from_env
 from dotenv import load_dotenv
 from json_logging import log_event, setup_logging
+from tracing import setup_tracing
 load_dotenv()
 
 # Structured logs (LOG_FORMAT=json in Kubernetes, readable text locally).
@@ -30,6 +31,10 @@ app = FastAPI(
     description="AI API with performance monitoring",
     version="1.0.0"
 )
+
+# OpenTelemetry traces to Tempo (only when OTEL_EXPORTER_OTLP_ENDPOINT is set).
+# Must run before the first Langfuse call so both use the same TracerProvider.
+setup_tracing("llm-app", app)
 
 # Prometheus metrics
 # "provider" and "model" labels show which LLM handled each request.

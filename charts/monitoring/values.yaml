@@ -82,6 +82,7 @@ rcaService:
     PYTHONUNBUFFERED: "1"
     LOG_FORMAT: "json"
     LOKI_URL: "http://loki-gateway.logging.svc.cluster.local"
+    OTEL_EXPORTER_OTLP_ENDPOINT: "http://alloy.logging.svc.cluster.local:4318"
   # Name of an existing Secret with extra settings (e.g. AZURE_OPENAI_API_KEY). Empty = none.
   existingSecret: ""
   service:

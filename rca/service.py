@@ -33,15 +33,18 @@ from dataclasses import dataclass
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
+from opentelemetry import trace
 from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
 
 from assistant.api import router as assistant_router
 from json_logging import log_event, setup_logging
+from tracing import setup_tracing
 from rca.analysis import RCAReport, analyze, render_text
 from rca.evidence import collect_evidence, default_settings, loki_url_from_env
 
 setup_logging("rca-service")
 log = logging.getLogger("rca")
+tracer = trace.get_tracer("rca")
 
 WEBHOOKS = Counter("llm_rca_webhooks_total", "Alertmanager notifications received", ["result"])
 RUNS = Counter("llm_rca_runs_total", "Completed root-cause analyses", ["llm_status"])
@@ -122,6 +125,12 @@ class RCAService:
             job = self.jobs.get(timeout=timeout)
         except queue.Empty:
             return None
+        # One trace per analysis: the Prometheus, Loki and LLM calls become its child spans.
+        # (A no-op when tracing is off.)
+        with tracer.start_as_current_span("rca_analysis", attributes={"rca.trigger": ", ".join(job.trigger)}):
+            return self._run_job(job)
+
+    def _run_job(self, job: Job) -> RCAReport | None:
         QUEUE_SIZE.set(self.jobs.qsize())
         log_event(log, logging.INFO, "RCA started for " + ", ".join(job.trigger),
                   event="rca_started", trigger=job.trigger,
@@ -170,6 +179,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="LLM Observability – Root-cause analysis and assistant", lifespan=lifespan)
+# Traces of webhook/assistant requests and of the Prometheus, Loki and Ollama calls (Stage 16).
+setup_tracing("rca-service", app)
 app.mount("/metrics", make_asgi_app())
 # Observability assistant (Stage 12.5): POST /assistant/ask, GET /assistant/questions
 app.include_router(assistant_router)

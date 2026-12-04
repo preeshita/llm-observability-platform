@@ -9,6 +9,7 @@ Extra fields are passed with log_event(), for example:
 In Grafana:  {app="llm-app"} | json | latency_seconds > 30
 
 Also:
+  * lines written while a traced request is running get trace_id and span_id (Stage 16)
   * uvicorn access lines for /health and /metrics are dropped (Kubernetes probes and
     Prometheus scrapes would otherwise be most of the log volume); other access lines
     get method, path, status and client as fields
@@ -26,8 +27,23 @@ import os
 import sys
 from datetime import datetime, timezone
 
+try:  # OpenTelemetry is optional; without it logs simply have no trace_id
+    from opentelemetry import trace as _otel_trace
+except ImportError:  # pragma: no cover
+    _otel_trace = None
+
 # Attributes every LogRecord has; anything else was added by the caller.
 _BASE_KEYS = ("ts", "level", "logger", "service", "message")
+
+
+def current_trace_ids() -> dict:
+    """trace_id and span_id of the active OpenTelemetry span, or {} when there is none."""
+    if _otel_trace is None:
+        return {}
+    context = _otel_trace.get_current_span().get_span_context()
+    if not context.is_valid:
+        return {}
+    return {"trace_id": format(context.trace_id, "032x"), "span_id": format(context.span_id, "016x")}
 
 
 def log_event(logger: logging.Logger, level: int, message: str, **fields) -> None:
@@ -53,6 +69,8 @@ class JsonFormatter(logging.Formatter):
         for key, value in (getattr(record, "fields", None) or {}).items():
             if key not in _BASE_KEYS:
                 entry[key] = value
+        # Lets Grafana jump from a log line to its trace in Tempo (Stage 16).
+        entry.update(current_trace_ids())
         if record.exc_info:
             entry["exception"] = self.formatException(record.exc_info)
         return json.dumps(entry, default=str, ensure_ascii=False)

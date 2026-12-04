@@ -32,6 +32,7 @@ config:
   OLLAMA_TIMEOUT_SECONDS: "120"
   LLM_MAX_OUTPUT_TOKENS: "200"
   LOG_FORMAT: "json"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://alloy.logging.svc.cluster.local:4318"
 
 # Name of a Secret that already exists in the namespace (created outside Helm
 # from k8s/app-secret.yaml, which is not committed). The chart never contains

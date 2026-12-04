@@ -494,7 +494,25 @@ Example queries (Grafana → Explore → Loki):
 {app="llm-app"} | json | event="llm_request" | latency_seconds > 30
 {app="anomaly-detector"} | json | event="anomaly_run"
 ```
+### 8. Traces with OpenTelemetry and Grafana Tempo
 
+Every request is traced end to end, so slow requests show where the time is spent.
+
+- The application and the RCA service use **OpenTelemetry** (`tracing.py`): incoming FastAPI requests (except `/health` and `/metrics`) and outgoing httpx calls to Ollama, Azure OpenAI, Prometheus and Loki become spans. Langfuse's `@observe` span joins the same trace; prompt and answer attributes are removed before export and stay in Langfuse only. Each RCA analysis is one `rca_analysis` trace.
+- Tracing is enabled only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (in the Helm charts), so tests and local runs are unchanged.
+- Spans go **service → Grafana Alloy (OTLP, ports 4317/4318) → Tempo**. Alloy already collects logs, so no separate collector is needed.
+- **Tempo** (`grafana-community/tempo` chart 3.2.1, single binary) keeps traces for 24 hours on a 2 Gi PVC. Settings: `tracing/tempo-values.yaml`. Grafana queries it at `http://host.docker.internal:31200` through `tracing/tempo-grafana-nodeport.yaml`.
+- JSON log lines written during a request contain `trace_id`, so Grafana links each log line to its trace and each trace to its logs.
+
+```powershell
+helm install tempo grafana-community/tempo --version 3.2.1 -n tracing --create-namespace -f tracing/tempo-values.yaml
+kubectl apply -f tracing/tempo-grafana-nodeport.yaml
+helm upgrade alloy grafana/alloy --version 1.16.0 -n logging -f logging/alloy-values.yaml
+```
+
+Grafana setup: a Tempo data source (`http://host.docker.internal:31200`) with *Trace to logs* → Loki (tag `service.name` as `app`, filter by trace ID), and on the Loki data source a derived field `TraceID` with regex `"trace_id": "(\w+)"` linking internally to Tempo.
+
+Example: a `/ask` request of 46 s spent 45.7 s in the Ollama call and about 0.2 s in the application itself.
 
 ## Example Prometheus metrics
 
@@ -551,7 +569,7 @@ llm-observability-platform/
 │   └── prerequisites/             # kept outside Helm on purpose
 │       ├── namespace.yaml
 │       └── prometheus-pvc.yaml
-├── logging/                       # Helm values for the logging stack
+├── logging/                       # Helm values: Loki and Grafana Alloy (logs + trace forwarding)
 │   ├── alloy-values.yaml
 │   └── loki-values.yaml
 ├── monitoring/
@@ -562,6 +580,9 @@ llm-observability-platform/
 │   ├── evidence.py
 │   └── service.py
 ├── tests/
+├── tracing/                       # Grafana Tempo (traces)
+│   ├── tempo-grafana-nodeport.yaml
+│   └── tempo-values.yaml
 ├── .dockerignore
 ├── .gitignore
 ├── Dockerfile
@@ -571,7 +592,8 @@ llm-observability-platform/
 ├── llm_providers.py
 ├── locustfile.py
 ├── main.py
-└── requirements.txt
+├── requirements.txt
+└── tracing.py                     # OpenTelemetry tracing setup
 ```
 
 The local Kubernetes Secret manifest (`k8s/app-secret.yaml`) and `.env` file are intentionally excluded from source control.

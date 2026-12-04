@@ -1,0 +1,33 @@
+# Grafana Tempo (grafana-community/tempo chart 3.2.1, Tempo 3.1.1)
+# Single-binary mode for a one-node Docker Desktop cluster.
+# Traces are stored on a local PVC and kept for 24 hours.
+#
+# Install:  helm install tempo grafana-community/tempo --version 3.2.1 -n tracing --create-namespace -f tracing/tempo-values.yaml
+# Change:   edit this file, then the same command with "helm upgrade" instead of "helm install"
+
+tempo:
+  # No anonymous usage reports to Grafana Labs.
+  reportingEnabled: false
+
+  # Delete traces older than this.
+  retention: 24h
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
+
+  extraEnv:
+    # Keep the Go heap a little below the memory limit.
+    - name: GOMEMLIMIT
+      value: 640MiB
+
+  # Receivers keep the chart defaults: OTLP gRPC 4317 and OTLP HTTP 4318
+  # (Alloy sends to 4317). Storage keeps the default local backend under /var/tempo.
+
+persistence:
+  enabled: true
+  size: 2Gi

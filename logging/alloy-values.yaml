@@ -1,6 +1,9 @@
 # Grafana Alloy (grafana/alloy chart 1.16.0, Alloy v1.22.0)
-# Runs as a DaemonSet, reads every pod's logs through the Kubernetes API
-# and sends them to Loki with the labels namespace, pod, container and app.
+# Runs as a DaemonSet and does two jobs:
+#   1. Logs (Stage 15): reads every pod's logs through the Kubernetes API and sends
+#      them to Loki with the labels namespace, pod, container and app.
+#   2. Traces (Stage 16): receives OpenTelemetry traces (OTLP) from the services on
+#      ports 4317 (gRPC) and 4318 (HTTP), batches them and forwards them to Tempo.
 #
 # Install:  helm install alloy grafana/alloy --version 1.16.0 -n logging -f logging/alloy-values.yaml
 
@@ -15,6 +18,17 @@ alloy:
     limits:
       cpu: 300m
       memory: 256Mi
+
+  # OTLP receiver ports, added to the Alloy Service (alloy.logging.svc.cluster.local).
+  extraPorts:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+      protocol: TCP
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+      protocol: TCP
 
   configMap:
     content: |
@@ -58,5 +72,39 @@ alloy:
       loki.write "local" {
         endpoint {
           url = "http://loki-gateway.logging.svc.cluster.local/loki/api/v1/push"
+        }
+      }
+
+      // ---- Traces (Stage 16) ----
+      // Receive OpenTelemetry traces from the services.
+      otelcol.receiver.otlp "default" {
+        grpc {
+          endpoint = "0.0.0.0:4317"
+        }
+
+        http {
+          endpoint = "0.0.0.0:4318"
+        }
+
+        output {
+          traces = [otelcol.processor.batch.default.input]
+        }
+      }
+
+      // Send spans in batches instead of one by one.
+      otelcol.processor.batch "default" {
+        output {
+          traces = [otelcol.exporter.otlp.tempo.input]
+        }
+      }
+
+      // Forward to Tempo (plain gRPC inside the cluster).
+      otelcol.exporter.otlp "tempo" {
+        client {
+          endpoint = "tempo.tracing.svc.cluster.local:4317"
+
+          tls {
+            insecure = true
+          }
         }
       }

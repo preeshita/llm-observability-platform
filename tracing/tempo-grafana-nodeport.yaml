@@ -1,0 +1,22 @@
+# Lets Grafana (running in Docker Compose) query Tempo at http://host.docker.internal:31200
+# The Tempo chart has no setting for a fixed NodePort, so this small Service is applied separately:
+#   kubectl apply -f tracing/tempo-grafana-nodeport.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: tempo-grafana
+  namespace: tracing
+  labels:
+    app.kubernetes.io/part-of: llm-observability
+spec:
+  type: NodePort
+  selector:
+    # Same labels the Tempo chart puts on its pod (release "tempo").
+    app.kubernetes.io/name: tempo
+    app.kubernetes.io/instance: tempo
+  ports:
+    - name: http-query
+      port: 3200
+      targetPort: 3200
+      nodePort: 31200
+      protocol: TCP

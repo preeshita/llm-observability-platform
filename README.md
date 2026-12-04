@@ -472,6 +472,30 @@ kubectl top pods -n default
 
 Do not commit secret manifests or real credentials. Use your own locally generated Kubernetes Secret.
 
+### 7. Logs with Loki and Grafana Alloy
+
+All pod logs are collected in one place and can be searched in Grafana next to the metrics.
+
+- **Loki** (`grafana-community/loki` chart 21.6.5, single-binary mode) stores logs on a 5 Gi PVC for 72 hours. Settings: `logging/loki-values.yaml`; Grafana reaches it at `http://host.docker.internal:31100` (NodePort).
+- **Grafana Alloy** (`grafana/alloy` chart 1.16.0, DaemonSet) reads every pod's logs through the Kubernetes API and adds the labels `namespace`, `pod`, `container` and `app`. Settings: `logging/alloy-values.yaml`.
+- The application, RCA service and anomaly detector write **structured JSON logs** (`LOG_FORMAT=json`, set in the Helm charts). Each `/ask` request produces one `llm_request` line with `status`, `http_status`, `error_type`, `provider`, `model`, `latency_seconds` and token counts. The question text is never logged. `/health` and `/metrics` access lines are dropped.
+- The **LLM Logs (Loki)** dashboard (`dashboards/llm-logs.json`) shows requests, failures by error type, latency percentiles and warnings per service, all computed from logs.
+- The **RCA service** adds log evidence to every analysis (failed requests by error type, recent failures, warning counts) when `LOKI_URL` is set.
+
+```powershell
+helm install loki grafana-community/loki --version 21.6.5 -n logging --create-namespace -f logging/loki-values.yaml
+helm install alloy grafana/alloy --version 1.16.0 -n logging -f logging/alloy-values.yaml
+```
+
+Example queries (Grafana → Explore → Loki):
+
+```logql
+{app="llm-app"} | json | event="llm_request" | status="error"
+{app="llm-app"} | json | event="llm_request" | latency_seconds > 30
+{app="anomaly-detector"} | json | event="anomaly_run"
+```
+
+
 ## Example Prometheus metrics
 
 The application exposes metrics such as:
@@ -503,40 +527,46 @@ Kubernetes monitoring includes kube-state-metrics series such as `kube_pod_statu
 llm-observability-platform/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml
-├── anomaly_detector/
+│       └── ci.yml                 # tests, Helm lint, Docker image build
+├── anomaly_detector/              # robust z-score anomaly detection service
 │   ├── config.py
 │   ├── detector.py
 │   ├── prometheus_api.py
 │   └── service.py
-├── docs/
-│   └── images/
-├── assistant/
+├── assistant/                     # observability assistant (POST /assistant/ask)
 │   ├── api.py
 │   ├── ask.py
 │   ├── data.py
 │   ├── explain.py
 │   ├── intents.py
 │   └── prometheus.py
-├── rca/
+├── charts/                        # Helm charts
+│   ├── llm-app/                   # FastAPI application
+│   └── monitoring/                # Prometheus, Alertmanager, anomaly detector, RCA service
+├── dashboards/
+│   └── llm-logs.json              # Grafana logs dashboard (Loki)
+├── docs/
+│   └── images/                    # README screenshots
+├── k8s/
+│   └── prerequisites/             # kept outside Helm on purpose
+│       ├── namespace.yaml
+│       └── prometheus-pvc.yaml
+├── logging/                       # Helm values for the logging stack
+│   ├── alloy-values.yaml
+│   └── loki-values.yaml
+├── monitoring/
+│   └── prometheus/
+│       └── prometheus.yml         # Docker Compose Prometheus only
+├── rca/                           # automatic root-cause analysis
 │   ├── analysis.py
 │   ├── evidence.py
 │   └── service.py
-├── charts/
-│   ├── llm-app/
-│   └── monitoring/
-├── k8s/
-│   └── prerequisites/
-│       ├── namespace.yaml
-│       └── prometheus-pvc.yaml
-├── monitoring/
-│   └── prometheus/
-│       └── prometheus.yml        # Docker Compose Prometheus only
 ├── tests/
 ├── .dockerignore
 ├── .gitignore
 ├── Dockerfile
 ├── docker-compose.yml
+├── json_logging.py                # structured JSON logging setup
 ├── llm_cost.py
 ├── llm_providers.py
 ├── locustfile.py

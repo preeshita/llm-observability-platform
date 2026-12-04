@@ -1,0 +1,86 @@
+# Loki (grafana-community/loki chart 21.6.5, Loki 3.7.11)
+# Single-binary ("Monolithic") mode for a one-node Docker Desktop cluster.
+# Logs are stored on a local PVC and kept for 7 days.
+#
+# Install:  helm install loki grafana-community/loki --version 21.6.5 -n logging --create-namespace -f logging/loki-values.yaml
+
+deploymentMode: Monolithic
+
+loki:
+  # Single tenant: no X-Scope-OrgID header needed by Alloy or Grafana.
+  auth_enabled: false
+
+  commonConfig:
+    replication_factor: 1
+
+  storage:
+    type: filesystem
+
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: index_
+          period: 24h
+
+  # Delete logs older than 3 days (the compactor does the deleting).
+  limits_config:
+    retention_period: 72h
+
+  compactor:
+    retention_enabled: true
+    delete_request_store: filesystem
+
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: true
+    size: 5Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
+  extraEnv:
+    # Keep the Go heap a little below the memory limit.
+    - name: GOMEMLIMIT
+      value: 640MiB
+
+# Small nginx in front of Loki. NodePort so Grafana (Docker Compose) can reach it
+# at http://host.docker.internal:31100
+gateway:
+  enabled: true
+  service:
+    type: NodePort
+    nodePort: 31100
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+# Not needed on a laptop: memcached caches (the chunks cache alone requests GBs),
+# the canary DaemonSet and the Helm test pod.
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+lokiCanary:
+  enabled: false
+test:
+  enabled: false
+
+# Other deployment modes off.
+backend:
+  replicas: 0
+read:
+  replicas: 0
+write:
+  replicas: 0

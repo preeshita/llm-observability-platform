@@ -1,0 +1,62 @@
+# Grafana Alloy (grafana/alloy chart 1.16.0, Alloy v1.22.0)
+# Runs as a DaemonSet, reads every pod's logs through the Kubernetes API
+# and sends them to Loki with the labels namespace, pod, container and app.
+#
+# Install:  helm install alloy grafana/alloy --version 1.16.0 -n logging -f logging/alloy-values.yaml
+
+controller:
+  type: daemonset
+
+alloy:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 300m
+      memory: 256Mi
+
+  configMap:
+    content: |
+      // Find all pods in the cluster.
+      discovery.kubernetes "pods" {
+        role = "pod"
+      }
+
+      // Turn Kubernetes metadata into a few readable Loki labels.
+      discovery.relabel "pods" {
+        targets = discovery.kubernetes.pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app"]
+          target_label  = "app"
+        }
+      }
+
+      // Read pod logs through the Kubernetes API (no host mounts needed).
+      loki.source.kubernetes "pods" {
+        targets    = discovery.relabel.pods.output
+        forward_to = [loki.write.local.receiver]
+      }
+
+      // Send to the Loki gateway in the logging namespace.
+      loki.write "local" {
+        endpoint {
+          url = "http://loki-gateway.logging.svc.cluster.local/loki/api/v1/push"
+        }
+      }

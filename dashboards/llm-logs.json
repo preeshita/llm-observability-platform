@@ -8,7 +8,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "editable": true,
   "refresh": "30s",
   "time": {
@@ -139,7 +139,7 @@
       "id": 3,
       "type": "stat",
       "title": "P95 latency (time range)",
-      "description": "From latency_seconds in successful request logs",
+      "description": "P95 of latency_seconds over all successful requests in the selected time range",
       "datasource": {
         "type": "loki",
         "uid": "${loki}"
@@ -179,7 +179,7 @@
             "type": "loki",
             "uid": "${loki}"
           },
-          "expr": "quantile_over_time(0.95, {app=\"llm-app\"} | json | event=\"llm_request\" | status=\"success\" | unwrap latency_seconds | __error__=\"\" [$__range])",
+          "expr": "quantile_over_time(0.95, {app=\"llm-app\"} | json | event=\"llm_request\" | status=\"success\" | unwrap latency_seconds | __error__=\"\" [$__range]) by ()",
           "queryType": "instant",
           "instant": true
         }
